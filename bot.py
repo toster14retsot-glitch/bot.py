@@ -3,6 +3,8 @@ import logging
 import os
 import random
 import sqlite3
+import time
+from datetime import datetime, timezone
 
 from aiogram import Bot, Dispatcher, F, Router
 from aiogram.filters import CommandStart
@@ -39,6 +41,23 @@ def init_db():
                 role TEXT DEFAULT 'user',
                 tickets INTEGER DEFAULT 0,
                 channel_link TEXT DEFAULT 'Не указана'
+            )
+        """)
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS wins (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER,
+                username TEXT,
+                role TEXT,
+                choice TEXT,
+                created_at TEXT
+            )
+        """)
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS messages (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER,
+                created_at INTEGER
             )
         """)
         conn.commit()
@@ -116,6 +135,58 @@ def get_role(user_id: int) -> str:
     user = get_user(user_id)
     return user["role"] if user else "user"
 
+def record_win(user_id: int, username: str, role_text: str, choice_text: str):
+    created_at = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+    with sqlite3.connect(DB_PATH) as conn:
+        cursor = conn.cursor()
+        cursor.execute(
+            "INSERT INTO wins (user_id, username, role, choice, created_at) VALUES (?, ?, ?, ?, ?)",
+            (user_id, username, role_text, choice_text, created_at),
+        )
+        conn.commit()
+
+def get_wins(user_id: int | None = None, limit: int = 20):
+    with sqlite3.connect(DB_PATH) as conn:
+        conn.row_factory = sqlite3.Row
+        cursor = conn.cursor()
+        if user_id is None:
+            cursor.execute(
+                "SELECT * FROM wins ORDER BY id DESC LIMIT ?",
+                (limit,),
+            )
+        else:
+            cursor.execute(
+                "SELECT * FROM wins WHERE user_id = ? ORDER BY id DESC LIMIT ?",
+                (user_id, limit),
+            )
+        return cursor.fetchall()
+
+def record_message(user_id: int):
+    now_ts = int(time.time())
+    with sqlite3.connect(DB_PATH) as conn:
+        cursor = conn.cursor()
+        cursor.execute(
+            "INSERT INTO messages (user_id, created_at) VALUES (?, ?)",
+            (user_id, now_ts),
+        )
+        conn.commit()
+
+def get_message_stats(user_id: int) -> tuple[int, int]:
+    day_ago = int(time.time()) - 86400
+    with sqlite3.connect(DB_PATH) as conn:
+        cursor = conn.cursor()
+        cursor.execute(
+            "SELECT COUNT(*) FROM messages WHERE user_id = ?",
+            (user_id,),
+        )
+        total = cursor.fetchone()[0]
+        cursor.execute(
+            "SELECT COUNT(*) FROM messages WHERE user_id = ? AND created_at >= ?",
+            (user_id, day_ago),
+        )
+        last_day = cursor.fetchone()[0]
+        return total, last_day
+
 # ================= СОСТОЯНИЯ (FSM) =================
 class AdminStates(StatesGroup):
     waiting_add_admin_id = State()
@@ -132,15 +203,17 @@ def get_main_menu(role: str) -> ReplyKeyboardMarkup:
             [KeyboardButton(text="👑 Профили админов"), KeyboardButton(text="🎟 Выдать билеты")],
             [KeyboardButton(text="➕ Добавить админа"), KeyboardButton(text="➖ Удалить админа")],
             [KeyboardButton(text="📢 Рассылка админам"), KeyboardButton(text="🪙 Монетка")],
+            [KeyboardButton(text="📜 История выигрышей")],
         ]
     elif role == "admin":
         buttons = [
             [KeyboardButton(text="👤 Мой профиль"), KeyboardButton(text="🔗 Изменить канал")],
-            [KeyboardButton(text="🪙 Монетка")],
+            [KeyboardButton(text="🪙 Монетка"), KeyboardButton(text="📜 История выигрышей")],
         ]
     else:
         buttons = [
             [KeyboardButton(text="👤 Мой профиль"), KeyboardButton(text="🪙 Монетка")],
+            [KeyboardButton(text="📜 История выигрышей")],
         ]
     return ReplyKeyboardMarkup(keyboard=buttons, resize_keyboard=True)
 
@@ -175,6 +248,7 @@ async def show_my_profile(message: Message):
     register_or_update_user(message.from_user.id, message.from_user.username)
     user = get_user(message.from_user.id)
     role = get_role(message.from_user.id)
+    total_msgs, day_msgs = get_message_stats(message.from_user.id)
 
     if role == "admin":
         text = (
@@ -182,15 +256,47 @@ async def show_my_profile(message: Message):
             f"• Юзернейм: {user['username']}\n"
             f"• ID: <code>{user['user_id']}</code>\n"
             f"• Канал: {user['channel_link']}\n"
-            f"• Билетов: <b>{user['tickets']}</b>"
+            f"• Билетов: <b>{user['tickets']}</b>\n"
+            f"• Сообщений за сутки: <b>{day_msgs}</b>\n"
+            f"• Сообщений за всё время: <b>{total_msgs}</b>"
         )
     else:
         text = (
             "<b>👤 Ваш профиль</b>\n\n"
             f"• Юзернейм: {user['username']}\n"
-            f"• Билетов: <b>{user['tickets']}</b>"
+            f"• Билетов: <b>{user['tickets']}</b>\n"
+            f"• Сообщений за сутки: <b>{day_msgs}</b>\n"
+            f"• Сообщений за всё время: <b>{total_msgs}</b>"
         )
     await message.answer(text, parse_mode="HTML")
+
+@router.message(F.text == "📜 История выигрышей")
+async def show_win_history(message: Message):
+    user_id = message.from_user.id
+    role = get_role(user_id)
+
+    if role == "owner":
+        wins = get_wins(user_id=None, limit=20)
+        title = "<b>📜 История выигрышей (последние 20):</b>\n"
+    else:
+        wins = get_wins(user_id=user_id, limit=10)
+        title = "<b>📜 Ваша история выигрышей (последние 10):</b>\n"
+
+    if not wins:
+        await message.answer("История выигрышей пока пуста.")
+        return
+
+    lines = [title]
+    for w in wins:
+        if role == "owner":
+            lines.append(
+                f"• {w['created_at']} — {w['username']} (<code>{w['user_id']}</code>, {w['role']})\n"
+                f"  Сторона: {w['choice']}"
+            )
+        else:
+            lines.append(f"• {w['created_at']} — победа (сторона: {w['choice']})")
+
+    await message.answer("\n".join(lines), parse_mode="HTML")
 
 # ================= ФУНКЦИОНАЛ АДМИНА (ССЫЛКА НА КАНАЛ) =================
 @router.message(F.text == "🔗 Изменить канал")
@@ -198,7 +304,10 @@ async def ask_channel_link(message: Message, state: FSMContext):
     if get_role(message.from_user.id) != "admin":
         return
     await state.set_state(AdminStates.waiting_channel_link)
-    await message.answer("Отправьте ссылку на ваш Telegram-канал (например, `https://t.me/mychannel`):", parse_mode="Markdown")
+    await message.answer(
+        "Отправьте ссылку на ваш Telegram-канал (например, `https://t.me/mychannel`):",
+        parse_mode="Markdown",
+    )
 
 @router.message(AdminStates.waiting_channel_link)
 async def save_channel_link(message: Message, state: FSMContext):
@@ -265,10 +374,12 @@ async def list_admin_profiles(message: Message):
 
     lines = ["<b>📋 Профили всех администраторов:</b>\n"]
     for a in admins:
+        total_msgs, day_msgs = get_message_stats(a["user_id"])
         lines.append(
             f"• ID: <code>{a['user_id']}</code> | {a['username']}\n"
             f"  Канал: {a['channel_link']}\n"
             f"  Билетов: <b>{a['tickets']}</b>\n"
+            f"  Сообщений: <b>{day_msgs}</b> за сутки / <b>{total_msgs}</b> всего\n"
         )
     await message.answer("\n".join(lines), parse_mode="HTML")
 
@@ -380,6 +491,9 @@ async def play_coin_game(callback: CallbackQuery):
     role_text = "Администратор" if role == "admin" else ("Владелец" if role == "owner" else "Обычный пользователь")
 
     if choice == result:
+        # Сохраняем победу в историю
+        record_win(user_id, user["username"], role_text, names[choice])
+
         await callback.message.edit_text(
             f"Вы выбрали: <b>{names[choice]}</b>\n"
             f"Выпало: <b>{names[result]}</b>\n\n"
@@ -406,6 +520,24 @@ async def play_coin_game(callback: CallbackQuery):
             parse_mode="HTML",
         )
     await callback.answer()
+
+# ================= ПОДСЧЁТ СООБЩЕНИЙ В ЧАТЕ =================
+@router.message(F.chat.type.in_({"group", "supergroup"}) & F.text)
+async def track_group_message(message: Message):
+    if not message.from_user or message.from_user.is_bot:
+        return
+
+    user_id = message.from_user.id
+    # Считаем только тех, кто нажал /start в боте
+    if not get_user(user_id):
+        return
+
+    text = message.text.strip()
+    words = text.split()
+    # Минимум 3 слова и не менее 7 символов
+    if len(words) >= 3 and len(text) >= 7:
+        register_or_update_user(user_id, message.from_user.username)
+        record_message(user_id)
 
 # ================= ЗАПУСК =================
 async def main():
