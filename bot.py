@@ -25,7 +25,8 @@ OWNER_ID = int(os.getenv("OWNER_ID", 0))
 DB_PATH = "bot_database.db"
 ANTIFLOOD_SECONDS = 0.5
 MESSAGES_PER_TICKET = 100
-WIN_CHANCE = 0.08  # 8% шанс победы, 92% шанс проигрыша
+REQUIRED_CHANNEL = "@yuiimp3_stars"
+REQUIRED_CHANNEL_URL = "https://t.me/yuiimp3_stars"
 # ================================================
 
 logging.basicConfig(level=logging.INFO)
@@ -56,14 +57,26 @@ def init_db():
                 username TEXT,
                 role TEXT,
                 choice TEXT,
+                prize TEXT DEFAULT '',
                 created_at TEXT
             )
         """)
+        # Миграция для старых баз данных без колонки prize
+        cursor.execute("PRAGMA table_info(wins)")
+        cols = [row[1] for row in cursor.fetchall()]
+        if "prize" not in cols:
+            cursor.execute("ALTER TABLE wins ADD COLUMN prize TEXT DEFAULT ''")
+
         cursor.execute("""
             CREATE TABLE IF NOT EXISTS messages (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 user_id INTEGER,
                 created_at INTEGER
+            )
+        """)
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS groups (
+                chat_id INTEGER PRIMARY KEY
             )
         """)
         conn.commit()
@@ -94,12 +107,31 @@ def get_user(user_id: int):
         cursor.execute("SELECT * FROM users WHERE user_id = ?", (user_id,))
         return cursor.fetchone()
 
+def get_all_users():
+    with sqlite3.connect(DB_PATH) as conn:
+        conn.row_factory = sqlite3.Row
+        cursor = conn.cursor()
+        cursor.execute("SELECT * FROM users")
+        return cursor.fetchall()
+
 def get_all_admins():
     with sqlite3.connect(DB_PATH) as conn:
         conn.row_factory = sqlite3.Row
         cursor = conn.cursor()
         cursor.execute("SELECT * FROM users WHERE role = 'admin'")
         return cursor.fetchall()
+
+def save_group(chat_id: int):
+    with sqlite3.connect(DB_PATH) as conn:
+        cursor = conn.cursor()
+        cursor.execute("INSERT OR IGNORE INTO groups (chat_id) VALUES (?)", (chat_id,))
+        conn.commit()
+
+def get_all_groups() -> list[int]:
+    with sqlite3.connect(DB_PATH) as conn:
+        cursor = conn.cursor()
+        cursor.execute("SELECT chat_id FROM groups")
+        return [row[0] for row in cursor.fetchall()]
 
 def set_role(user_id: int, role: str):
     with sqlite3.connect(DB_PATH) as conn:
@@ -141,13 +173,13 @@ def get_role(user_id: int) -> str:
     user = get_user(user_id)
     return user["role"] if user else "user"
 
-def record_win(user_id: int, username: str, role_text: str, choice_text: str):
+def record_win(user_id: int, username: str, role_text: str, choice_text: str, prize: str):
     created_at = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
     with sqlite3.connect(DB_PATH) as conn:
         cursor = conn.cursor()
         cursor.execute(
-            "INSERT INTO wins (user_id, username, role, choice, created_at) VALUES (?, ?, ?, ?, ?)",
-            (user_id, username, role_text, choice_text, created_at),
+            "INSERT INTO wins (user_id, username, role, choice, prize, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+            (user_id, username, role_text, choice_text, prize, created_at),
         )
         conn.commit()
 
@@ -200,11 +232,38 @@ def get_message_stats(user_id: int) -> tuple[int, int]:
         last_day = cursor.fetchone()[0]
         return total, last_day
 
+# ================= ПРОВЕРКА ПОДПИСКИ =================
+async def is_subscribed(user_id: int) -> bool:
+    if user_id == OWNER_ID:
+        return True
+    try:
+        member = await bot.get_chat_member(chat_id=REQUIRED_CHANNEL, user_id=user_id)
+        return member.status in {"creator", "administrator", "member", "restricted"}
+    except Exception:
+        return False
+
+def get_sub_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="📢 Подписаться на канал", url=REQUIRED_CHANNEL_URL)],
+        [InlineKeyboardButton(text="✅ Проверить подписку", callback_data="check_sub")],
+    ])
+
+async def ensure_subscribed_message(message: Message) -> bool:
+    if await is_subscribed(message.from_user.id):
+        return True
+    await message.answer(
+        f"❗️ Для использования бота необходимо подписаться на канал {REQUIRED_CHANNEL}.\n"
+        f"После подписки нажмите кнопку ниже:",
+        reply_markup=get_sub_keyboard(),
+    )
+    return False
+
 # ================= СОСТОЯНИЯ (FSM) =================
 class AdminStates(StatesGroup):
     waiting_add_admin_id = State()
     waiting_remove_admin_id = State()
-    waiting_broadcast_text = State()
+    waiting_broadcast_admins_text = State()
+    waiting_broadcast_all_text = State()
     waiting_ticket_user_id = State()
     waiting_ticket_amount = State()
     waiting_channel_link = State()
@@ -214,19 +273,21 @@ def get_main_menu(role: str) -> ReplyKeyboardMarkup:
     if role == "owner":
         buttons = [
             [KeyboardButton(text="👤 Мой профиль"), KeyboardButton(text="👑 Профили админов")],
-            [KeyboardButton(text="🎟 Выдать билеты"), KeyboardButton(text="📢 Рассылка админам")],
+            [KeyboardButton(text="🎟 Выдать билеты"), KeyboardButton(text="🛒 Купить билеты")],
+            [KeyboardButton(text="📢 Рассылка админам"), KeyboardButton(text="📣 Рассылка всем")],
             [KeyboardButton(text="➕ Добавить админа"), KeyboardButton(text="➖ Удалить админа")],
             [KeyboardButton(text="🪙 Монетка"), KeyboardButton(text="📜 История выигрышей")],
         ]
     elif role == "admin":
         buttons = [
             [KeyboardButton(text="👤 Мой профиль"), KeyboardButton(text="🔗 Изменить канал")],
-            [KeyboardButton(text="🪙 Монетка"), KeyboardButton(text="📜 История выигрышей")],
+            [KeyboardButton(text="🪙 Монетка"), KeyboardButton(text="🛒 Купить билеты")],
+            [KeyboardButton(text="📜 История выигрышей")],
         ]
     else:
         buttons = [
-            [KeyboardButton(text="👤 Мой профиль"), KeyboardButton(text="🪙 Монетка")],
-            [KeyboardButton(text="📜 История выигрышей")],
+            [KeyboardButton(text="👤 Мой профиль"), KeyboardButton(text="🛒 Купить билеты")],
+            [KeyboardButton(text="🪙 Монетка"), KeyboardButton(text="📜 История выигрышей")],
         ]
     return ReplyKeyboardMarkup(keyboard=buttons, resize_keyboard=True)
 
@@ -243,6 +304,8 @@ def get_coin_keyboard() -> InlineKeyboardMarkup:
 async def cmd_start(message: Message, state: FSMContext):
     await state.clear()
     register_or_update_user(message.from_user.id, message.from_user.username)
+    if not await ensure_subscribed_message(message):
+        return
     role = get_role(message.from_user.id)
 
     role_names = {
@@ -256,8 +319,30 @@ async def cmd_start(message: Message, state: FSMContext):
         reply_markup=get_main_menu(role),
     )
 
+@router.callback_query(F.data == "check_sub")
+async def cb_check_sub(callback: CallbackQuery):
+    if await is_subscribed(callback.from_user.id):
+        register_or_update_user(callback.from_user.id, callback.from_user.username)
+        role = get_role(callback.from_user.id)
+        await callback.message.delete()
+        await callback.message.answer(
+            "✅ Подписка подтверждена! Выберите действие в меню ниже:",
+            reply_markup=get_main_menu(role),
+        )
+        await callback.answer()
+    else:
+        await callback.answer("❌ Вы ещё не подписаны на канал!", show_alert=True)
+
+@router.message(F.text == "🛒 Купить билеты")
+async def buy_tickets(message: Message):
+    if not await ensure_subscribed_message(message):
+        return
+    await message.answer("1 билет = 2 рублям/1 звезде. для приобретения писать @yuiimp3")
+
 @router.message(F.text == "👤 Мой профиль")
 async def show_my_profile(message: Message):
+    if not await ensure_subscribed_message(message):
+        return
     register_or_update_user(message.from_user.id, message.from_user.username)
     user = get_user(message.from_user.id)
     role = get_role(message.from_user.id)
@@ -294,6 +379,8 @@ async def show_my_profile(message: Message):
 
 @router.message(F.text == "📜 История выигрышей")
 async def show_win_history(message: Message):
+    if not await ensure_subscribed_message(message):
+        return
     user_id = message.from_user.id
     role = get_role(user_id)
 
@@ -310,19 +397,22 @@ async def show_win_history(message: Message):
 
     lines = [title]
     for w in wins:
+        prize_str = f" | Приз: <b>{w['prize']}</b>" if w["prize"] else ""
         if role == "owner":
             lines.append(
                 f"• {w['created_at']} — {w['username']} (<code>{w['user_id']}</code>, {w['role']})\n"
-                f"  Сторона: {w['choice']}"
+                f"  Сторона: {w['choice']}{prize_str}"
             )
         else:
-            lines.append(f"• {w['created_at']} — победа (сторона: {w['choice']})")
+            lines.append(f"• {w['created_at']} — победа ({w['choice']}){prize_str}")
 
     await message.answer("\n".join(lines), parse_mode="HTML")
 
 # ================= ФУНКЦИОНАЛ АДМИНА (ССЫЛКА НА КАНАЛ) =================
 @router.message(F.text == "🔗 Изменить канал")
 async def ask_channel_link(message: Message, state: FSMContext):
+    if not await ensure_subscribed_message(message):
+        return
     if get_role(message.from_user.id) != "admin":
         return
     await state.set_state(AdminStates.waiting_channel_link)
@@ -406,14 +496,14 @@ async def list_admin_profiles(message: Message):
     await message.answer("\n".join(lines), parse_mode="HTML")
 
 @router.message(F.text == "📢 Рассылка админам")
-async def ask_broadcast(message: Message, state: FSMContext):
+async def ask_broadcast_admins(message: Message, state: FSMContext):
     if message.from_user.id != OWNER_ID:
         return
-    await state.set_state(AdminStates.waiting_broadcast_text)
+    await state.set_state(AdminStates.waiting_broadcast_admins_text)
     await message.answer("Отправьте сообщение, которое нужно разослать всем администраторам:")
 
-@router.message(AdminStates.waiting_broadcast_text)
-async def process_broadcast(message: Message, state: FSMContext):
+@router.message(AdminStates.waiting_broadcast_admins_text)
+async def process_broadcast_admins(message: Message, state: FSMContext):
     admins = get_all_admins()
     await state.clear()
     if not admins:
@@ -431,7 +521,35 @@ async def process_broadcast(message: Message, state: FSMContext):
             sent += 1
         except Exception:
             pass
-    await message.answer(f"✅ Рассылка завершена. Доставлено: {sent} из {len(admins)}.")
+    await message.answer(f"✅ Рассылка админам завершена. Доставлено: {sent} из {len(admins)}.")
+
+@router.message(F.text == "📣 Рассылка всем")
+async def ask_broadcast_all(message: Message, state: FSMContext):
+    if message.from_user.id != OWNER_ID:
+        return
+    await state.set_state(AdminStates.waiting_broadcast_all_text)
+    await message.answer("Отправьте сообщение, которое нужно разослать ВСЕМ пользователям бота:")
+
+@router.message(AdminStates.waiting_broadcast_all_text)
+async def process_broadcast_all(message: Message, state: FSMContext):
+    users = get_all_users()
+    await state.clear()
+    if not users:
+        await message.answer("Нет пользователей для рассылки.")
+        return
+
+    sent = 0
+    for u in users:
+        try:
+            await bot.send_message(
+                u["user_id"],
+                f"📣 <b>Сообщение от владельца:</b>\n\n{message.text}",
+                parse_mode="HTML",
+            )
+            sent += 1
+        except Exception:
+            pass
+    await message.answer(f"✅ Рассылка всем завершена. Доставлено: {sent} из {len(users)}.")
 
 @router.message(F.text == "🎟 Выдать билеты")
 async def ask_ticket_user(message: Message, state: FSMContext):
@@ -477,6 +595,8 @@ async def process_ticket_amount(message: Message, state: FSMContext):
 # ================= МИНИ-ИГРА «МОНЕТКА» =================
 @router.message(F.text == "🪙 Монетка")
 async def start_coin_game(message: Message):
+    if not await ensure_subscribed_message(message):
+        return
     register_or_update_user(message.from_user.id, message.from_user.username)
     user = get_user(message.from_user.id)
 
@@ -486,15 +606,44 @@ async def start_coin_game(message: Message):
 
     await message.answer(
         f"🪙 <b>Мини-игра «Монетка»</b>\n"
-        f"Стоимость игры: <b>1 билет</b> (у вас: {user['tickets']}).\n"
+        f"Стоимость игры: <b>1 билет</b> (у вас: {user['tickets']}).\n\n"
+        f"<b>Возможные призы:</b>\n"
+        f"• 15 звёзд — 33%\n"
+        f"• 25 звёзд — 11%\n"
+        f"• 50 звёзд — 2%\n"
+        f"• 100 звёзд — 0.5%\n\n"
         f"Выберите сторону:",
         parse_mode="HTML",
         reply_markup=get_coin_keyboard(),
     )
 
+def roll_coin_prize() -> str | None:
+    """
+    Розыгрыш приза по шансам:
+    - 100 звёзд: 0.5%  (0.0 .. 0.005)
+    - 50 звёзд:  2.0%  (0.005 .. 0.025)
+    - 25 звёзд: 11.0%  (0.025 .. 0.135)
+    - 15 звёзд: 33.0%  (0.135 .. 0.465)
+    - Проигрыш: 53.5%  (0.465 .. 1.0)
+    """
+    r = random.random()
+    if r < 0.005:
+        return "100 звёзд ⭐"
+    elif r < 0.025:
+        return "50 звёзд ⭐"
+    elif r < 0.135:
+        return "25 звёзд ⭐"
+    elif r < 0.465:
+        return "15 звёзд ⭐"
+    return None
+
 @router.callback_query(F.data.startswith("coin:"))
 async def play_coin_game(callback: CallbackQuery):
     user_id = callback.from_user.id
+    if not await is_subscribed(user_id):
+        await callback.answer(f"Сначала подпишитесь на {REQUIRED_CHANNEL}!", show_alert=True)
+        return
+
     register_or_update_user(user_id, callback.from_user.username)
     user = get_user(user_id)
 
@@ -506,35 +655,51 @@ async def play_coin_game(callback: CallbackQuery):
     add_tickets(user_id, -1)
 
     choice = callback.data.split(":")[1]
-    is_win = random.random() < WIN_CHANCE  # 8% шанс на победу, 92% на проигрыш
+    prize = roll_coin_prize()
     other_side = "tails" if choice == "heads" else "heads"
-    result = choice if is_win else other_side
+    result = choice if prize else other_side
 
     names = {"heads": "Орёл 🦅", "tails": "Решка 🪙"}
     role = get_role(user_id)
     role_text = "Администратор" if role == "admin" else ("Владелец" if role == "owner" else "Обычный пользователь")
 
-    if is_win:
+    if prize:
         # Сохраняем победу в историю
-        record_win(user_id, user["username"], role_text, names[choice])
+        record_win(user_id, user["username"], role_text, names[choice], prize)
 
         await callback.message.edit_text(
             f"Вы выбрали: <b>{names[choice]}</b>\n"
             f"Выпало: <b>{names[result]}</b>\n\n"
-            f"🎉 <b>Поздравляем, вы выиграли!</b>\n"
+            f"🎉 <b>Поздравляем, вы выиграли: {prize}!</b>\n"
             f"Осталось билетов: <b>{user['tickets'] - 1}</b>",
             parse_mode="HTML",
         )
         # Уведомление владельцу
         if user_id != OWNER_ID:
-            await bot.send_message(
-                OWNER_ID,
-                f"🏆 <b>Победа в мини-игре «Монетка»!</b>\n\n"
-                f"• ID: <code>{user_id}</code>\n"
-                f"• Юзернейм: {user['username']}\n"
-                f"• Роль: <b>{role_text}</b>",
-                parse_mode="HTML",
-            )
+            try:
+                await bot.send_message(
+                    OWNER_ID,
+                    f"🏆 <b>Победа в мини-игре «Монетка»!</b>\n\n"
+                    f"• ID: <code>{user_id}</code>\n"
+                    f"• Юзернейм: {user['username']}\n"
+                    f"• Роль: <b>{role_text}</b>\n"
+                    f"• Приз: <b>{prize}</b>",
+                    parse_mode="HTML",
+                )
+            except Exception:
+                pass
+
+        # Уведомление во все добавленные чаты (группы)
+        for chat_id in get_all_groups():
+            try:
+                await bot.send_message(
+                    chat_id,
+                    f"🎉 <b>У нас победитель в «Монетке»!</b>\n"
+                    f"Игрок {user['username']} выиграл <b>{prize}</b>!",
+                    parse_mode="HTML",
+                )
+            except Exception:
+                pass
     else:
         await callback.message.edit_text(
             f"Вы выбрали: <b>{names[choice]}</b>\n"
@@ -548,6 +713,9 @@ async def play_coin_game(callback: CallbackQuery):
 # ================= ПОДСЧЁТ СООБЩЕНИЙ В ЧАТЕ (С АНТИФЛУДОМ И НАГРАДОЙ) =================
 @router.message(F.chat.type.in_({"group", "supergroup"}) & F.text)
 async def track_group_message(message: Message):
+    # Запоминаем чат, чтобы присылать туда уведомления о выигрышах
+    save_group(message.chat.id)
+
     if not message.from_user or message.from_user.is_bot:
         return
 
