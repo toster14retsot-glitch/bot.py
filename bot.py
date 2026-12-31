@@ -23,12 +23,18 @@ from aiogram.types import (
 BOT_TOKEN = os.getenv("BOT_TOKEN")
 OWNER_ID = int(os.getenv("OWNER_ID", 0))
 DB_PATH = "bot_database.db"
+ANTIFLOOD_SECONDS = 0.5
+MESSAGES_PER_TICKET = 100
+WIN_CHANCE = 0.08  # 8% шанс победы, 92% шанс проигрыша
 # ================================================
 
 logging.basicConfig(level=logging.INFO)
 bot = Bot(token=BOT_TOKEN)
 dp = Dispatcher()
 router = Router()
+
+# Словарь для хранения времени последнего засчитанного сообщения (антифлуд)
+last_message_time: dict[int, float] = {}
 
 # ================= РАБОТА С БАЗОЙ ДАННЫХ =================
 def init_db():
@@ -161,7 +167,8 @@ def get_wins(user_id: int | None = None, limit: int = 20):
             )
         return cursor.fetchall()
 
-def record_message(user_id: int):
+def record_message(user_id: int) -> int:
+    """Сохраняет сообщение и возвращает общее количество сообщений пользователя."""
     now_ts = int(time.time())
     with sqlite3.connect(DB_PATH) as conn:
         cursor = conn.cursor()
@@ -169,7 +176,13 @@ def record_message(user_id: int):
             "INSERT INTO messages (user_id, created_at) VALUES (?, ?)",
             (user_id, now_ts),
         )
+        cursor.execute(
+            "SELECT COUNT(*) FROM messages WHERE user_id = ?",
+            (user_id,),
+        )
+        total = cursor.fetchone()[0]
         conn.commit()
+        return total
 
 def get_message_stats(user_id: int) -> tuple[int, int]:
     day_ago = int(time.time()) - 86400
@@ -200,10 +213,10 @@ class AdminStates(StatesGroup):
 def get_main_menu(role: str) -> ReplyKeyboardMarkup:
     if role == "owner":
         buttons = [
-            [KeyboardButton(text="👑 Профили админов"), KeyboardButton(text="🎟 Выдать билеты")],
+            [KeyboardButton(text="👤 Мой профиль"), KeyboardButton(text="👑 Профили админов")],
+            [KeyboardButton(text="🎟 Выдать билеты"), KeyboardButton(text="📢 Рассылка админам")],
             [KeyboardButton(text="➕ Добавить админа"), KeyboardButton(text="➖ Удалить админа")],
-            [KeyboardButton(text="📢 Рассылка админам"), KeyboardButton(text="🪙 Монетка")],
-            [KeyboardButton(text="📜 История выигрышей")],
+            [KeyboardButton(text="🪙 Монетка"), KeyboardButton(text="📜 История выигрышей")],
         ]
     elif role == "admin":
         buttons = [
@@ -250,7 +263,16 @@ async def show_my_profile(message: Message):
     role = get_role(message.from_user.id)
     total_msgs, day_msgs = get_message_stats(message.from_user.id)
 
-    if role == "admin":
+    if role == "owner":
+        text = (
+            "<b>👑 Профиль владельца</b>\n\n"
+            f"• Юзернейм: {user['username']}\n"
+            f"• ID: <code>{user['user_id']}</code>\n"
+            f"• Билетов: <b>{user['tickets']}</b>\n"
+            f"• Сообщений за сутки: <b>{day_msgs}</b>\n"
+            f"• Сообщений за всё время: <b>{total_msgs}</b>"
+        )
+    elif role == "admin":
         text = (
             "<b>👤 Профиль администратора</b>\n\n"
             f"• Юзернейм: {user['username']}\n"
@@ -484,13 +506,15 @@ async def play_coin_game(callback: CallbackQuery):
     add_tickets(user_id, -1)
 
     choice = callback.data.split(":")[1]
-    result = random.choice(["heads", "tails"])  # Ровно 50/50
+    is_win = random.random() < WIN_CHANCE  # 8% шанс на победу, 92% на проигрыш
+    other_side = "tails" if choice == "heads" else "heads"
+    result = choice if is_win else other_side
 
     names = {"heads": "Орёл 🦅", "tails": "Решка 🪙"}
     role = get_role(user_id)
     role_text = "Администратор" if role == "admin" else ("Владелец" if role == "owner" else "Обычный пользователь")
 
-    if choice == result:
+    if is_win:
         # Сохраняем победу в историю
         record_win(user_id, user["username"], role_text, names[choice])
 
@@ -521,7 +545,7 @@ async def play_coin_game(callback: CallbackQuery):
         )
     await callback.answer()
 
-# ================= ПОДСЧЁТ СООБЩЕНИЙ В ЧАТЕ =================
+# ================= ПОДСЧЁТ СООБЩЕНИЙ В ЧАТЕ (С АНТИФЛУДОМ И НАГРАДОЙ) =================
 @router.message(F.chat.type.in_({"group", "supergroup"}) & F.text)
 async def track_group_message(message: Message):
     if not message.from_user or message.from_user.is_bot:
@@ -532,12 +556,29 @@ async def track_group_message(message: Message):
     if not get_user(user_id):
         return
 
-    text = message.text.strip()
-    words = text.split()
-    # Минимум 3 слова и не менее 7 символов
-    if len(words) >= 3 and len(text) >= 7:
-        register_or_update_user(user_id, message.from_user.username)
-        record_message(user_id)
+    # Антифлуд: не раньше 0.5 сек после предыдущего сообщения от этого пользователя
+    now = time.monotonic()
+    last_time = last_message_time.get(user_id, 0.0)
+    if now - last_time < ANTIFLOOD_SECONDS:
+        return
+
+    last_message_time[user_id] = now
+    register_or_update_user(user_id, message.from_user.username)
+    total_msgs = record_message(user_id)
+
+    # Начисление 1 билета за каждые 100 сообщений
+    if total_msgs > 0 and total_msgs % MESSAGES_PER_TICKET == 0:
+        add_tickets(user_id, 1)
+        user = get_user(user_id)
+        try:
+            await bot.send_message(
+                user_id,
+                f"🎟 <b>Поздравляем!</b> Вы написали <b>{total_msgs}</b> сообщений в чате.\n"
+                f"Вам начислен <b>+1 билет</b>! Текущий баланс: <b>{user['tickets']}</b>.",
+                parse_mode="HTML",
+            )
+        except Exception:
+            pass
 
 # ================= ЗАПУСК =================
 async def main():
