@@ -28,10 +28,84 @@ BOT_TOKEN = os.getenv("BOT_TOKEN")
 OWNER_ID = int(os.getenv("OWNER_ID", 0))
 DB_PATH = "bot_database.db"
 ANTIFLOOD_SECONDS = 0.5
-MESSAGES_PER_TICKET = 100
 DAILY_BONUS_SECONDS = 86400  # 24 часа
 REQUIRED_CHANNEL = "@yuiimp3_stars"
 REQUIRED_CHANNEL_URL = "https://t.me/yuiimp3_stars"
+
+# Настройки игры «Альянс»
+STARTING_COINS = 50
+SAWMILL_CYCLE_SECONDS = 300       # 5 минут
+MINE_COOLDOWN_SECONDS = 900       # 15 минут
+FORGE_SMELT_SECONDS = 300         # 5 минут
+EXPEDITION_DURATION_SECONDS = 300 # 5 минут
+EXPEDITION_ENERGY_COST = 10       # 10 энергии на поход
+ENERGY_REGEN_PER_UNIT_SECONDS = 120  # 1 энергия за 2 минуты (10 энергии за 20 минут)
+MAX_BUILDING_LEVEL = 10
+
+ARMORS = {
+    "wood": {
+        "name": "Деревянная броня",
+        "emoji": "🪵",
+        "defense": 10,
+        "cost": {"coins": 50, "wood": 25},
+    },
+    "steel": {
+        "name": "Стальная броня",
+        "emoji": "🛡",
+        "defense": 25,
+        "cost": {"coins": 100, "steel": 25},
+    },
+    "diamond": {
+        "name": "Алмазная броня",
+        "emoji": "💎",
+        "defense": 50,
+        "cost": {"coins": 500, "diamonds": 50},
+    },
+}
+
+WEAPONS = {
+    "wood_sword": {
+        "name": "Деревянный меч",
+        "emoji": "🗡",
+        "damage": 10,
+        "cost": {"coins": 25, "wood": 10},
+    },
+    "bow": {
+        "name": "Лук",
+        "emoji": "🏹",
+        "damage": 15,
+        "cost": {"coins": 35, "wood": 10},
+    },
+    "steel_sword": {
+        "name": "Стальной меч",
+        "emoji": "⚔️",
+        "damage": 25,
+        "cost": {"coins": 75, "steel": 25},
+    },
+    "diamond_sword": {
+        "name": "Алмазный меч",
+        "emoji": "💎🗡",
+        "damage": 200,
+        "cost": {"coins": 500, "steel": 10, "diamonds": 25},
+    },
+}
+
+RESOURCE_NAMES = {
+    "coins": "монет",
+    "wood": "дерева",
+    "stone": "камня",
+    "coal": "угля",
+    "iron": "железа",
+    "steel": "стали",
+    "diamonds": "алмазов",
+}
+
+MINE_RESOURCES = {
+    "coal": {"name": "Уголь", "emoji": "🪨", "chance": 35.0, "min": 3, "max": 10},
+    "stone": {"name": "Камень", "emoji": "🧱", "chance": 35.0, "min": 3, "max": 10},
+    "iron": {"name": "Железо", "emoji": "⛓", "chance": 20.0, "min": 2, "max": 5},
+    "diamonds": {"name": "Алмаз", "emoji": "💎", "chance": 10.0, "min": 1, "max": 1},
+}
 # ================================================
 
 logging.basicConfig(level=logging.INFO)
@@ -47,6 +121,56 @@ rps_games: dict[str, dict] = {}
 
 # Активные игры «Крестики-нолики» в чатах
 ttt_games: dict[str, dict] = {}
+
+
+# ================= ВСПОМОГАТЕЛЬНЫЕ ФУНКЦИИ =================
+def format_duration(seconds: int) -> str:
+    seconds = max(0, int(seconds))
+    mins, secs = divmod(seconds, 60)
+    hours, mins = divmod(mins, 60)
+    if hours > 0:
+        return f"{hours} ч {mins} мин {secs} сек"
+    if mins > 0:
+        return f"{mins} мин {secs} сек"
+    return f"{secs} сек"
+
+
+def format_cost(cost: dict[str, int]) -> str:
+    parts = [f"{amount} {RESOURCE_NAMES[res]}" for res, amount in cost.items() if amount > 0]
+    return ", ".join(parts)
+
+
+def get_sawmill_cost(target_level: int) -> dict[str, int]:
+    return {"coins": 25 * (2 ** (target_level - 1))}
+
+
+def get_sawmill_yield(level: int) -> int:
+    return 1 * (2 ** (level - 1))
+
+
+def get_mine_cost(target_level: int) -> dict[str, int]:
+    mult = 2 ** (target_level - 1)
+    return {"coins": 25 * mult, "wood": 25 * mult}
+
+
+def get_mine_mult(level: int) -> int:
+    return 2 ** (level - 1)
+
+
+def get_forge_cost(target_level: int) -> dict[str, int]:
+    mult = 2 ** (target_level - 1)
+    return {"coins": 35 * mult, "wood": 25 * mult, "coal": 10 * mult}
+
+
+def get_forge_inputs(level: int) -> dict[str, int]:
+    mult = 2 ** (level - 1)
+    return {"coal": 6 * mult, "iron": 3 * mult}
+
+
+def get_forge_output_range(level: int) -> tuple[int, int]:
+    mult = 2 ** (level - 1)
+    return (1 * mult, 2 * mult)
+
 
 # ================= РАБОТА С БАЗОЙ ДАННЫХ =================
 def init_db():
@@ -65,7 +189,6 @@ def init_db():
                 last_daily_ticket INTEGER DEFAULT 0
             )
         """)
-        # Миграция старых баз данных для таблицы users
         cursor.execute("PRAGMA table_info(users)")
         user_cols = [row[1] for row in cursor.fetchall()]
         if "full_name" not in user_cols:
@@ -129,7 +252,269 @@ def init_db():
                 created_at TEXT
             )
         """)
+
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS coin_history (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER,
+                username TEXT,
+                delta INTEGER,
+                balance_after INTEGER,
+                reason TEXT,
+                created_at TEXT
+            )
+        """)
+
+        cursor.execute(f"""
+            CREATE TABLE IF NOT EXISTS alliance_players (
+                user_id INTEGER PRIMARY KEY,
+                energy INTEGER DEFAULT 100,
+                max_energy INTEGER DEFAULT 100,
+                hp INTEGER DEFAULT 100,
+                max_hp INTEGER DEFAULT 100,
+                damage INTEGER DEFAULT 1,
+                defense INTEGER DEFAULT 1,
+                coins INTEGER DEFAULT {STARTING_COINS},
+                wood INTEGER DEFAULT 0,
+                stone INTEGER DEFAULT 0,
+                coal INTEGER DEFAULT 0,
+                iron INTEGER DEFAULT 0,
+                steel INTEGER DEFAULT 0,
+                diamonds INTEGER DEFAULT 0,
+                sawmill_level INTEGER DEFAULT 0,
+                sawmill_last_collect INTEGER DEFAULT 0,
+                mine_level INTEGER DEFAULT 0,
+                mine_last_use INTEGER DEFAULT 0,
+                forge_level INTEGER DEFAULT 0,
+                forge_end_ts INTEGER DEFAULT 0,
+                forge_pending_steel INTEGER DEFAULT 0,
+                owned_armors TEXT DEFAULT '',
+                equipped_armor TEXT DEFAULT '',
+                owned_weapons TEXT DEFAULT '',
+                equipped_weapon TEXT DEFAULT '',
+                last_energy_update INTEGER DEFAULT {now_ts},
+                expedition_end_ts INTEGER DEFAULT 0,
+                expedition_pending_event TEXT DEFAULT ''
+            )
+        """)
+
+        # Миграция колонок для alliance_players
+        cursor.execute("PRAGMA table_info(alliance_players)")
+        ap_cols = [row[1] for row in cursor.fetchall()]
+        if "owned_weapons" not in ap_cols:
+            cursor.execute("ALTER TABLE alliance_players ADD COLUMN owned_weapons TEXT DEFAULT ''")
+        if "equipped_weapon" not in ap_cols:
+            cursor.execute("ALTER TABLE alliance_players ADD COLUMN equipped_weapon TEXT DEFAULT ''")
+        if "last_energy_update" not in ap_cols:
+            cursor.execute(f"ALTER TABLE alliance_players ADD COLUMN last_energy_update INTEGER DEFAULT {now_ts}")
+        if "expedition_end_ts" not in ap_cols:
+            cursor.execute("ALTER TABLE alliance_players ADD COLUMN expedition_end_ts INTEGER DEFAULT 0")
+        if "expedition_pending_event" not in ap_cols:
+            cursor.execute("ALTER TABLE alliance_players ADD COLUMN expedition_pending_event TEXT DEFAULT ''")
+
         conn.commit()
+
+
+def ensure_alliance_player(user_id: int):
+    now_ts = int(time.time())
+    with sqlite3.connect(DB_PATH) as conn:
+        cursor = conn.cursor()
+        cursor.execute("SELECT user_id FROM alliance_players WHERE user_id = ?", (user_id,))
+        if not cursor.fetchone():
+            cursor.execute(
+                """
+                INSERT INTO alliance_players (user_id, coins, last_energy_update)
+                VALUES (?, ?, ?)
+                """,
+                (user_id, STARTING_COINS, now_ts),
+            )
+            conn.commit()
+
+
+def update_energy_regen(user_id: int):
+    """
+    Автоматически восстанавливает энергию:
+    10 единиц энергии восстанавливаются за 20 минут (1 энергия за 120 секунд).
+    """
+    ensure_alliance_player(user_id)
+    now_ts = int(time.time())
+    with sqlite3.connect(DB_PATH) as conn:
+        cursor = conn.cursor()
+        cursor.execute("SELECT energy, max_energy, last_energy_update FROM alliance_players WHERE user_id = ?", (user_id,))
+        row = cursor.fetchone()
+        if not row:
+            return
+        energy, max_energy, last_upd = row[0], row[1], row[2] or now_ts
+        if energy >= max_energy:
+            cursor.execute("UPDATE alliance_players SET last_energy_update = ? WHERE user_id = ?", (now_ts, user_id))
+            conn.commit()
+            return
+
+        elapsed = max(0, now_ts - last_upd)
+        recovered = elapsed // ENERGY_REGEN_PER_UNIT_SECONDS
+        if recovered > 0:
+            new_energy = min(max_energy, energy + recovered)
+            if new_energy >= max_energy:
+                new_last = now_ts
+            else:
+                new_last = last_upd + (recovered * ENERGY_REGEN_PER_UNIT_SECONDS)
+            cursor.execute(
+                "UPDATE alliance_players SET energy = ?, last_energy_update = ? WHERE user_id = ?",
+                (new_energy, new_last, user_id),
+            )
+            conn.commit()
+
+
+def get_alliance_player(user_id: int):
+    ensure_alliance_player(user_id)
+    update_energy_regen(user_id)
+    with sqlite3.connect(DB_PATH) as conn:
+        conn.row_factory = sqlite3.Row
+        cursor = conn.cursor()
+        cursor.execute("SELECT * FROM alliance_players WHERE user_id = ?", (user_id,))
+        return cursor.fetchone()
+
+
+def get_owned_armors(player) -> list[str]:
+    raw = player["owned_armors"] or ""
+    return [x for x in raw.split(",") if x in ARMORS]
+
+
+def get_owned_weapons(player) -> list[str]:
+    raw = player["owned_weapons"] or ""
+    return [x for x in raw.split(",") if x in WEAPONS]
+
+
+def get_total_defense(player) -> int:
+    base_def = player["defense"]
+    eq = player["equipped_armor"] or ""
+    if eq in ARMORS:
+        return base_def + ARMORS[eq]["defense"]
+    return base_def
+
+
+def get_total_damage(player) -> int:
+    base_dmg = player["damage"]
+    eq = player["equipped_weapon"] or ""
+    if eq in WEAPONS:
+        return base_dmg + WEAPONS[eq]["damage"]
+    return base_dmg
+
+
+def add_coins(user_id: int, amount: int, reason: str = "") -> tuple[bool, int, int]:
+    """
+    Изменяет баланс монет игрока (не ниже 0) и пишет запись в coin_history.
+    Возвращает (успех, фактическое_изменение, новый_баланс).
+    """
+    ensure_alliance_player(user_id)
+    created_at = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+    with sqlite3.connect(DB_PATH) as conn:
+        cursor = conn.cursor()
+        cursor.execute("SELECT coins FROM alliance_players WHERE user_id = ?", (user_id,))
+        row = cursor.fetchone()
+        if not row:
+            return False, 0, 0
+        cursor.execute("SELECT username FROM users WHERE user_id = ?", (user_id,))
+        u_row = cursor.fetchone()
+        username = u_row[0] if (u_row and u_row[0]) else "Без юзернейма"
+
+        old_balance = row[0]
+        new_balance = max(0, old_balance + amount)
+        actual_delta = new_balance - old_balance
+        cursor.execute("UPDATE alliance_players SET coins = ? WHERE user_id = ?", (new_balance, user_id))
+        if actual_delta != 0:
+            cursor.execute(
+                """
+                INSERT INTO coin_history (user_id, username, delta, balance_after, reason, created_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (user_id, username, actual_delta, new_balance, reason or "Изменение монет", created_at),
+            )
+        conn.commit()
+        return True, actual_delta, new_balance
+
+
+def modify_resources(user_id: int, changes: dict[str, int], reason: str = "") -> bool:
+    """
+    Проверяет достаточность всех отрицательных изменений и применяет изменения атомарно.
+    """
+    ensure_alliance_player(user_id)
+    allowed_cols = set(RESOURCE_NAMES.keys())
+    for col in changes:
+        if col not in allowed_cols:
+            return False
+
+    created_at = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+    with sqlite3.connect(DB_PATH) as conn:
+        conn.row_factory = sqlite3.Row
+        cursor = conn.cursor()
+        cursor.execute("SELECT * FROM alliance_players WHERE user_id = ?", (user_id,))
+        player = cursor.fetchone()
+        if not player:
+            return False
+
+        for col, delta in changes.items():
+            if player[col] + delta < 0:
+                return False
+
+        sets = []
+        vals = []
+        for col, delta in changes.items():
+            if delta != 0:
+                sets.append(f"{col} = {col} + ?")
+                vals.append(delta)
+
+        if sets:
+            vals.append(user_id)
+            cursor.execute(f"UPDATE alliance_players SET {', '.join(sets)} WHERE user_id = ?", tuple(vals))
+
+        if changes.get("coins", 0) != 0:
+            coin_delta = changes["coins"]
+            new_coins = player["coins"] + coin_delta
+            cursor.execute("SELECT username FROM users WHERE user_id = ?", (user_id,))
+            u_row = cursor.fetchone()
+            username = u_row[0] if (u_row and u_row[0]) else "Без юзернейма"
+            cursor.execute(
+                """
+                INSERT INTO coin_history (user_id, username, delta, balance_after, reason, created_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (user_id, username, coin_delta, new_coins, reason or "Операция в Альянсе", created_at),
+            )
+        conn.commit()
+        return True
+
+
+def collect_sawmill_if_ready(user_id: int) -> tuple[int, int]:
+    player = get_alliance_player(user_id)
+    level = player["sawmill_level"]
+    if level <= 0:
+        return 0, 0
+    now_ts = int(time.time())
+    last_ts = player["sawmill_last_collect"]
+    if last_ts <= 0:
+        with sqlite3.connect(DB_PATH) as conn:
+            conn.execute("UPDATE alliance_players SET sawmill_last_collect = ? WHERE user_id = ?", (now_ts, user_id))
+            conn.commit()
+        return 0, SAWMILL_CYCLE_SECONDS
+
+    elapsed = max(0, now_ts - last_ts)
+    cycles = elapsed // SAWMILL_CYCLE_SECONDS
+    if cycles > 0:
+        gain = cycles * get_sawmill_yield(level)
+        new_last = last_ts + cycles * SAWMILL_CYCLE_SECONDS
+        with sqlite3.connect(DB_PATH) as conn:
+            conn.execute(
+                "UPDATE alliance_players SET wood = wood + ?, sawmill_last_collect = ? WHERE user_id = ?",
+                (gain, new_last, user_id),
+            )
+            conn.commit()
+        next_in = SAWMILL_CYCLE_SECONDS - (max(0, now_ts - new_last) % SAWMILL_CYCLE_SECONDS)
+        return gain, next_in
+
+    next_in = SAWMILL_CYCLE_SECONDS - (elapsed % SAWMILL_CYCLE_SECONDS)
+    return 0, next_in
+
 
 def register_or_update_user(
     user_id: int,
@@ -164,6 +549,8 @@ def register_or_update_user(
                 (user_id, uname, full_name, role, started_val, last_daily),
             )
         conn.commit()
+    ensure_alliance_player(user_id)
+
 
 def get_user(user_id: int):
     with sqlite3.connect(DB_PATH) as conn:
@@ -172,6 +559,7 @@ def get_user(user_id: int):
         cursor.execute("SELECT * FROM users WHERE user_id = ?", (user_id,))
         return cursor.fetchone()
 
+
 def get_started_users():
     with sqlite3.connect(DB_PATH) as conn:
         conn.row_factory = sqlite3.Row
@@ -179,12 +567,14 @@ def get_started_users():
         cursor.execute("SELECT * FROM users WHERE started = 1")
         return cursor.fetchall()
 
+
 def get_all_admins():
     with sqlite3.connect(DB_PATH) as conn:
         conn.row_factory = sqlite3.Row
         cursor = conn.cursor()
         cursor.execute("SELECT * FROM users WHERE role = 'admin'")
         return cursor.fetchall()
+
 
 def save_group(chat_id: int, title: str | None = None, username: str | None = None):
     title_val = title or ""
@@ -207,11 +597,13 @@ def save_group(chat_id: int, title: str | None = None, username: str | None = No
             )
         conn.commit()
 
+
 def remove_group(chat_id: int):
     with sqlite3.connect(DB_PATH) as conn:
         cursor = conn.cursor()
         cursor.execute("DELETE FROM groups WHERE chat_id = ?", (chat_id,))
         conn.commit()
+
 
 def get_all_groups() -> list[int]:
     with sqlite3.connect(DB_PATH) as conn:
@@ -219,12 +611,14 @@ def get_all_groups() -> list[int]:
         cursor.execute("SELECT chat_id FROM groups")
         return [row[0] for row in cursor.fetchall()]
 
+
 def get_all_groups_info():
     with sqlite3.connect(DB_PATH) as conn:
         conn.row_factory = sqlite3.Row
         cursor = conn.cursor()
         cursor.execute("SELECT * FROM groups")
         return cursor.fetchall()
+
 
 def set_role(user_id: int, role: str):
     with sqlite3.connect(DB_PATH) as conn:
@@ -239,11 +633,8 @@ def set_role(user_id: int, role: str):
             )
         conn.commit()
 
+
 def add_tickets(user_id: int, amount: int, reason: str = "") -> tuple[bool, int, int]:
-    """
-    Изменяет баланс билетов пользователя (не ниже 0) и записывает операцию в ticket_history.
-    Возвращает (найден_ли_пользователь, фактическое_изменение, новый_баланс).
-    """
     created_at = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
     with sqlite3.connect(DB_PATH) as conn:
         cursor = conn.cursor()
@@ -266,6 +657,7 @@ def add_tickets(user_id: int, amount: int, reason: str = "") -> tuple[bool, int,
         conn.commit()
         return True, actual_delta, new_balance
 
+
 def get_ticket_history(user_id: int | None = None, limit: int = 20):
     with sqlite3.connect(DB_PATH) as conn:
         conn.row_factory = sqlite3.Row
@@ -279,6 +671,7 @@ def get_ticket_history(user_id: int | None = None, limit: int = 20):
             )
         return cursor.fetchall()
 
+
 def update_channel_link(user_id: int, link: str):
     with sqlite3.connect(DB_PATH) as conn:
         cursor = conn.cursor()
@@ -288,11 +681,13 @@ def update_channel_link(user_id: int, link: str):
         )
         conn.commit()
 
+
 def get_role(user_id: int) -> str:
     if user_id == OWNER_ID:
         return "owner"
     user = get_user(user_id)
     return user["role"] if user else "user"
+
 
 def record_win(user_id: int, username: str, role_text: str, choice_text: str, prize: str):
     created_at = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
@@ -303,6 +698,7 @@ def record_win(user_id: int, username: str, role_text: str, choice_text: str, pr
             (user_id, username, role_text, choice_text, prize, created_at),
         )
         conn.commit()
+
 
 def get_wins(user_id: int | None = None, limit: int = 20):
     with sqlite3.connect(DB_PATH) as conn:
@@ -317,11 +713,13 @@ def get_wins(user_id: int | None = None, limit: int = 20):
             )
         return cursor.fetchall()
 
+
 def parse_stars_from_prize(prize: str | None) -> int:
     if not prize:
         return 0
     match = re.search(r"\d+", prize)
     return int(match.group()) if match else 0
+
 
 def get_coin_leaderboard(limit: int = 10) -> list[dict]:
     with sqlite3.connect(DB_PATH) as conn:
@@ -360,35 +758,56 @@ def get_coin_leaderboard(limit: int = 10) -> list[dict]:
     )
     return ranked[:limit]
 
-def get_pvp_leaderboard(win_reason: str, loss_reason: str, limit: int = 10):
+
+def get_pvp_leaderboard(win_reasons: tuple[str, ...], loss_reasons: tuple[str, ...], limit: int = 10) -> list[dict]:
+    all_reasons = win_reasons + loss_reasons
+    placeholders = ",".join("?" for _ in all_reasons)
+    stats: dict[int, dict] = {}
+
     with sqlite3.connect(DB_PATH) as conn:
         conn.row_factory = sqlite3.Row
         cursor = conn.cursor()
-        cursor.execute(
-            """
-            SELECT
-                t.user_id,
-                COALESCE(u.username, t.username, 'Без юзернейма') AS username,
-                COALESCE(u.full_name, '') AS full_name,
-                SUM(CASE WHEN t.reason = ? THEN 1 ELSE 0 END) AS wins,
-                SUM(CASE WHEN t.reason = ? THEN 1 ELSE 0 END) AS losses
-            FROM ticket_history t
-            LEFT JOIN users u ON t.user_id = u.user_id
-            WHERE t.reason IN (?, ?)
-            GROUP BY t.user_id
-            ORDER BY wins DESC, losses ASC, t.user_id ASC
-            LIMIT ?
-            """,
-            (win_reason, loss_reason, win_reason, loss_reason, limit),
-        )
-        return cursor.fetchall()
+        for table in ("ticket_history", "coin_history"):
+            cursor.execute(
+                f"""
+                SELECT
+                    t.user_id,
+                    COALESCE(u.username, t.username, 'Без юзернейма') AS username,
+                    COALESCE(u.full_name, '') AS full_name,
+                    t.reason
+                FROM {table} t
+                LEFT JOIN users u ON t.user_id = u.user_id
+                WHERE t.reason IN ({placeholders})
+                """,
+                all_reasons,
+            )
+            for r in cursor.fetchall():
+                uid = r["user_id"]
+                if uid not in stats:
+                    stats[uid] = {
+                        "user_id": uid,
+                        "username": r["username"],
+                        "full_name": r["full_name"],
+                        "wins": 0,
+                        "losses": 0,
+                    }
+                if r["reason"] in win_reasons:
+                    stats[uid]["wins"] += 1
+                elif r["reason"] in loss_reasons:
+                    stats[uid]["losses"] += 1
+
+    ranked = sorted(
+        stats.values(),
+        key=lambda x: (-x["wins"], x["losses"], x["user_id"]),
+    )
+    return ranked[:limit]
+
 
 def get_bot_info_stats() -> dict:
     with sqlite3.connect(DB_PATH) as conn:
         conn.row_factory = sqlite3.Row
         cursor = conn.cursor()
 
-        # Всего выиграно звёзд в «Монетке» и разбивка по призам
         cursor.execute("SELECT prize FROM wins")
         win_rows = cursor.fetchall()
         total_stars = 0
@@ -400,7 +819,6 @@ def get_bot_info_stats() -> dict:
             if stars > 0:
                 prize_breakdown[stars] = prize_breakdown.get(stars, 0) + 1
 
-        # Потрачено билетов по каждой игре
         cursor.execute(
             """
             SELECT reason, COALESCE(SUM(ABS(delta)), 0) AS spent
@@ -416,7 +834,19 @@ def get_bot_info_stats() -> dict:
         rps_spent = spent_map.get("Проигрыш в КНБ", 0)
         ttt_spent = spent_map.get("Проигрыш в Крестики-нолики", 0)
 
-        # Общая статистика бота
+        cursor.execute(
+            """
+            SELECT reason, COALESCE(SUM(ABS(delta)), 0) AS spent
+            FROM coin_history
+            WHERE delta < 0
+              AND reason IN ('Проигрыш в КНБ (монеты)', 'Проигрыш в Крестики-нолики (монеты)')
+            GROUP BY reason
+            """
+        )
+        c_spent_map = {r["reason"]: r["spent"] for r in cursor.fetchall()}
+        rps_coins_spent = c_spent_map.get("Проигрыш в КНБ (монеты)", 0)
+        ttt_coins_spent = c_spent_map.get("Проигрыш в Крестики-нолики (монеты)", 0)
+
         cursor.execute("SELECT COUNT(*) FROM users")
         total_users = cursor.fetchone()[0]
         cursor.execute("SELECT COUNT(*) FROM users WHERE started = 1")
@@ -434,14 +864,16 @@ def get_bot_info_stats() -> dict:
         "rps_spent": rps_spent,
         "ttt_spent": ttt_spent,
         "total_spent": coin_spent + rps_spent + ttt_spent,
+        "rps_coins_spent": rps_coins_spent,
+        "ttt_coins_spent": ttt_coins_spent,
         "total_users": total_users,
         "started_users": started_users,
         "admins_count": admins_count,
         "groups_count": groups_count,
     }
 
+
 def record_message(user_id: int, chat_id: int) -> int:
-    """Сохраняет сообщение и возвращает общее количество сообщений пользователя."""
     now_ts = int(time.time())
     with sqlite3.connect(DB_PATH) as conn:
         cursor = conn.cursor()
@@ -453,6 +885,7 @@ def record_message(user_id: int, chat_id: int) -> int:
         total = cursor.fetchone()[0]
         conn.commit()
         return total
+
 
 def get_message_stats(user_id: int) -> tuple[int, int]:
     day_ago = int(time.time()) - DAILY_BONUS_SECONDS
@@ -466,6 +899,7 @@ def get_message_stats(user_id: int) -> tuple[int, int]:
         )
         last_day = cursor.fetchone()[0]
         return total, last_day
+
 
 def get_chat_top_stats(chat_id: int, limit: int = 15):
     day_ago = int(time.time()) - DAILY_BONUS_SECONDS
@@ -491,6 +925,7 @@ def get_chat_top_stats(chat_id: int, limit: int = 15):
         )
         return cursor.fetchall()
 
+
 def format_display_name(user_row) -> str:
     username = user_row["username"] if user_row["username"] else "Без юзернейма"
     full_name = user_row["full_name"] if user_row["full_name"] else ""
@@ -499,6 +934,7 @@ def format_display_name(user_row) -> str:
     if full_name:
         return html.escape(full_name)
     return f"ID {user_row['user_id']}"
+
 
 def build_leaderboard_text(game_key: str) -> str:
     medals = {1: "🥇", 2: "🥈", 3: "🥉"}
@@ -516,7 +952,11 @@ def build_leaderboard_text(game_key: str) -> str:
         return "\n".join(lines)
 
     if game_key == "rps":
-        rows = get_pvp_leaderboard("Победа в КНБ", "Проигрыш в КНБ", limit=10)
+        rows = get_pvp_leaderboard(
+            ("Победа в КНБ", "Победа в КНБ (монеты)"),
+            ("Проигрыш в КНБ", "Проигрыш в КНБ (монеты)"),
+            limit=10,
+        )
         if not rows:
             return "<b>🏆 Таблица лидеров — КНБ</b>\n\nПока никто не играл в КНБ."
         lines = ["<b>🏆 Таблица лидеров — КНБ (топ 10):</b>\n"]
@@ -528,7 +968,11 @@ def build_leaderboard_text(game_key: str) -> str:
             )
         return "\n".join(lines)
 
-    rows = get_pvp_leaderboard("Победа в Крестики-нолики", "Проигрыш в Крестики-нолики", limit=10)
+    rows = get_pvp_leaderboard(
+        ("Победа в Крестики-нолики", "Победа в Крестики-нолики (монеты)"),
+        ("Проигрыш в Крестики-нолики", "Проигрыш в Крестики-нолики (монеты)"),
+        limit=10,
+    )
     if not rows:
         return "<b>🏆 Таблица лидеров — Крестики-нолики</b>\n\nПока никто не играл в Крестики-нолики."
     lines = ["<b>🏆 Таблица лидеров — Крестики-нолики (топ 10):</b>\n"]
@@ -539,6 +983,7 @@ def build_leaderboard_text(game_key: str) -> str:
             f"{prefix} {name} — побед: <b>{r['wins']}</b> | поражений: <b>{r['losses']}</b>"
         )
     return "\n".join(lines)
+
 
 async def build_chats_list_text() -> str:
     groups = get_all_groups_info()
@@ -571,6 +1016,7 @@ async def build_chats_list_text() -> str:
 
     return "\n".join(lines)
 
+
 # ================= ПРОВЕРКА ПОДПИСКИ =================
 async def is_subscribed(user_id: int) -> bool:
     if user_id == OWNER_ID:
@@ -581,11 +1027,13 @@ async def is_subscribed(user_id: int) -> bool:
     except Exception:
         return False
 
+
 def get_sub_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text="📢 Подписаться на канал", url=REQUIRED_CHANNEL_URL)],
         [InlineKeyboardButton(text="✅ Проверить подписку", callback_data="check_sub")],
     ])
+
 
 async def ensure_subscribed_message(message: Message) -> bool:
     if await is_subscribed(message.from_user.id):
@@ -596,6 +1044,7 @@ async def ensure_subscribed_message(message: Message) -> bool:
         reply_markup=get_sub_keyboard(),
     )
     return False
+
 
 # ================= СОСТОЯНИЯ (FSM) =================
 class AdminStates(StatesGroup):
@@ -609,12 +1058,18 @@ class AdminStates(StatesGroup):
     waiting_take_ticket_user_id = State()
     waiting_take_ticket_amount = State()
     waiting_give_all_tickets_amount = State()
+    waiting_give_coin_user_id = State()
+    waiting_give_coin_amount = State()
+    waiting_take_coin_user_id = State()
+    waiting_take_coin_amount = State()
     waiting_channel_link = State()
+
 
 # ================= КЛАВИАТУРЫ =================
 def get_main_menu(role: str) -> ReplyKeyboardMarkup:
     if role == "owner":
         buttons = [
+            [KeyboardButton(text="⚔️ Альянс")],
             [KeyboardButton(text="👤 Мой профиль"), KeyboardButton(text="👑 Профили админов")],
             [KeyboardButton(text="🎟 Билеты"), KeyboardButton(text="🛒 Купить билеты")],
             [KeyboardButton(text="🎮 Мини-игры"), KeyboardButton(text="💬 Список чатов")],
@@ -625,6 +1080,7 @@ def get_main_menu(role: str) -> ReplyKeyboardMarkup:
         ]
     elif role == "admin":
         buttons = [
+            [KeyboardButton(text="⚔️ Альянс")],
             [KeyboardButton(text="👤 Мой профиль"), KeyboardButton(text="🔗 Изменить канал")],
             [KeyboardButton(text="🎮 Мини-игры"), KeyboardButton(text="🛒 Купить билеты")],
             [KeyboardButton(text="📊 История билетов"), KeyboardButton(text="📜 История выигрышей")],
@@ -632,11 +1088,75 @@ def get_main_menu(role: str) -> ReplyKeyboardMarkup:
         ]
     else:
         buttons = [
+            [KeyboardButton(text="⚔️ Альянс")],
             [KeyboardButton(text="👤 Мой профиль"), KeyboardButton(text="🛒 Купить билеты")],
             [KeyboardButton(text="🎮 Мини-игры"), KeyboardButton(text="💬 Список чатов")],
             [KeyboardButton(text="📊 История билетов"), KeyboardButton(text="📜 История выигрышей")],
         ]
     return ReplyKeyboardMarkup(keyboard=buttons, resize_keyboard=True)
+
+
+def get_alliance_menu(role: str) -> ReplyKeyboardMarkup:
+    buttons = [
+        [KeyboardButton(text="🧍 Персонаж"), KeyboardButton(text="🏰 Королевство")],
+        [KeyboardButton(text="🧭 Заработок монет"), KeyboardButton(text="🎮 Мини-игры")],
+        [KeyboardButton(text="💬 Список чатов")],
+    ]
+    if role == "owner":
+        buttons.append([KeyboardButton(text="💰 Управление монетами")])
+    buttons.append([KeyboardButton(text="⬅️ В главное меню")])
+    return ReplyKeyboardMarkup(keyboard=buttons, resize_keyboard=True)
+
+
+def get_kingdom_keyboard(player) -> InlineKeyboardMarkup:
+    sw_lvl = player["sawmill_level"]
+    mn_lvl = player["mine_level"]
+    fg_lvl = player["forge_level"]
+    sw_label = f"🪓 Лесопилка (ур. {sw_lvl})" if sw_lvl > 0 else "🪓 Лесопилка (не построена)"
+    mn_label = f"⛏ Шахта (ур. {mn_lvl})" if mn_lvl > 0 else "⛏ Шахта (не построена)"
+    fg_label = f"🔥 Кузница (ур. {fg_lvl})" if fg_lvl > 0 else "🔥 Кузница (не построена)"
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text=sw_label, callback_data="al:sawmill")],
+        [InlineKeyboardButton(text=mn_label, callback_data="al:mine")],
+        [InlineKeyboardButton(text=fg_label, callback_data="al:forge")],
+        [InlineKeyboardButton(text="🛡 Магазин оружия и брони", callback_data="al:shop")],
+    ])
+
+
+def get_expedition_keyboard(status: str) -> InlineKeyboardMarkup:
+    if status == "ready":
+        return InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="🧭 Отправиться в поход (-10 ⚡)", callback_data="al:expedition_start")],
+            [InlineKeyboardButton(text="🔄 Обновить статус", callback_data="al:expedition_refresh")],
+        ])
+    elif status == "in_progress":
+        return InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="🔄 Обновить таймер", callback_data="al:expedition_refresh")],
+        ])
+    elif status == "finished":
+        return InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="📜 Узнать итоги похода", callback_data="al:expedition_claim")],
+        ])
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="🔄 Обновить статус", callback_data="al:expedition_refresh")],
+    ])
+
+
+def get_city_event_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="🚪 Войти в город (рискнуть)", callback_data="al:city_enter")],
+        [InlineKeyboardButton(text="🚶 Пройти мимо", callback_data="al:city_pass")],
+    ])
+
+
+def get_owner_coins_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [
+            InlineKeyboardButton(text="➕ Дать монеты", callback_data="owner_coins:give"),
+            InlineKeyboardButton(text="➖ Забрать монеты", callback_data="owner_coins:take"),
+        ]
+    ])
+
 
 def get_minigames_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=[
@@ -652,6 +1172,7 @@ def get_minigames_keyboard() -> InlineKeyboardMarkup:
         ],
     ])
 
+
 def get_leaderboard_menu_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=[
         [
@@ -665,6 +1186,7 @@ def get_leaderboard_menu_keyboard() -> InlineKeyboardMarkup:
             InlineKeyboardButton(text="⬅️ Назад к мини-играм", callback_data="menu:minigames"),
         ],
     ])
+
 
 def get_leaderboard_keyboard(game_key: str) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=[
@@ -681,12 +1203,14 @@ def get_leaderboard_keyboard(game_key: str) -> InlineKeyboardMarkup:
         ],
     ])
 
+
 def get_chat_game_info_keyboard(game_key: str) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text="🏆 Таблица лидеров", callback_data=f"lb:{game_key}")],
         [InlineKeyboardButton(text="💬 Список чатов", callback_data="show_chats")],
         [InlineKeyboardButton(text="⬅️ Назад к мини-играм", callback_data="menu:minigames")],
     ])
+
 
 def get_owner_tickets_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=[
@@ -699,12 +1223,14 @@ def get_owner_tickets_keyboard() -> InlineKeyboardMarkup:
         ],
     ])
 
+
 def get_ticket_history_owner_keyboard(mode: str) -> InlineKeyboardMarkup:
     if mode == "all":
         btn = InlineKeyboardButton(text="👤 Показать только мои", callback_data="th:my")
     else:
         btn = InlineKeyboardButton(text="📋 Показать все операции", callback_data="th:all")
     return InlineKeyboardMarkup(inline_keyboard=[[btn]])
+
 
 def get_coin_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=[
@@ -716,12 +1242,14 @@ def get_coin_keyboard() -> InlineKeyboardMarkup:
         [InlineKeyboardButton(text="⬅️ Назад к мини-играм", callback_data="menu:minigames")],
     ])
 
+
 def get_coin_result_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text="🔄 Сыграть снова", callback_data="menu:coin")],
         [InlineKeyboardButton(text="🏆 Таблица лидеров", callback_data="lb_new:coin")],
         [InlineKeyboardButton(text="⬅️ Назад к мини-играм", callback_data="menu:minigames")],
     ])
+
 
 def get_rps_keyboard(game_id: str) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=[
@@ -734,6 +1262,7 @@ def get_rps_keyboard(game_id: str) -> InlineKeyboardMarkup:
             InlineKeyboardButton(text="❌ Отменить / Отказаться", callback_data=f"rps_cancel:{game_id}"),
         ],
     ])
+
 
 def get_ttt_keyboard(game_id: str, board: list[str]) -> InlineKeyboardMarkup:
     symbols = {"": "⬜️", "X": "❌", "O": "⭕"}
@@ -752,11 +1281,12 @@ def get_ttt_keyboard(game_id: str, board: list[str]) -> InlineKeyboardMarkup:
     rows.append([InlineKeyboardButton(text="❌ Отменить / Сдаться", callback_data=f"ttt_cancel:{game_id}")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
+
 def check_ttt_winner(board: list[str]) -> str | None:
     win_lines = [
-        (0, 1, 2), (3, 4, 5), (6, 7, 8),  # строки
-        (0, 3, 6), (1, 4, 7), (2, 5, 8),  # столбцы
-        (0, 4, 8), (2, 4, 6),             # диагонали
+        (0, 1, 2), (3, 4, 5), (6, 7, 8),
+        (0, 3, 6), (1, 4, 7), (2, 5, 8),
+        (0, 4, 8), (2, 4, 6),
     ]
     for a, b, c in win_lines:
         if board[a] and board[a] == board[b] == board[c]:
@@ -764,6 +1294,33 @@ def check_ttt_winner(board: list[str]) -> str | None:
     if all(cell != "" for cell in board):
         return "draw"
     return None
+
+
+def parse_pvp_bet(text: str) -> tuple[str | None, int, str | None]:
+    parts = (text or "").strip().split()
+    if len(parts) == 1:
+        return "tickets", 1, None
+
+    coin_words = {"монеты", "монет", "монета", "монетами", "coins", "coin", "м"}
+    ticket_words = {"билеты", "билет", "tickets", "ticket", "б"}
+    arg1 = parts[1].lower()
+
+    if arg1 in ticket_words:
+        return "tickets", 1, None
+
+    if arg1 in coin_words:
+        if len(parts) < 3:
+            return None, 0, "Укажите сумму ставки в монетах. Пример:\n<code>/rps монеты 10</code> или <code>/ttt монеты 10</code>"
+        if not parts[2].isdigit() or int(parts[2]) <= 0:
+            return None, 0, "❌ Ставка в монетах должна быть целым положительным числом."
+        return "coins", int(parts[2]), None
+
+    return None, 0, (
+        "Неверный формат команды.\n"
+        "• На билет: просто ответьте командой (<code>/rps</code>, <code>/knb</code>, <code>/ttt</code>, <code>/xo</code>)\n"
+        "• На монеты: <code>/rps монеты 10</code> или <code>/ttt монеты 10</code>"
+    )
+
 
 # ================= ОТСЛЕЖИВАНИЕ ДОБАВЛЕНИЯ В ЧАТЫ =================
 @router.my_chat_member()
@@ -773,6 +1330,7 @@ async def on_bot_chat_member(event: ChatMemberUpdated):
             save_group(event.chat.id, event.chat.title, event.chat.username)
         elif event.new_chat_member.status in {"left", "kicked"}:
             remove_group(event.chat.id)
+
 
 # ================= ОБЩИЕ ХЭНДЛЕРЫ =================
 @router.message(CommandStart())
@@ -808,6 +1366,7 @@ async def cmd_start(message: Message, state: FSMContext):
         reply_markup=get_main_menu(role),
     )
 
+
 @router.callback_query(F.data == "check_sub")
 async def cb_check_sub(callback: CallbackQuery):
     if await is_subscribed(callback.from_user.id):
@@ -834,20 +1393,1236 @@ async def cb_check_sub(callback: CallbackQuery):
     else:
         await callback.answer("❌ Вы ещё не подписаны на канал!", show_alert=True)
 
+
+@router.message(F.chat.type == "private", F.text == "⬅️ В главное меню")
+async def back_to_main_menu(message: Message, state: FSMContext):
+    await state.clear()
+    if not await ensure_subscribed_message(message):
+        return
+    role = get_role(message.from_user.id)
+    await message.answer(
+        "Вы вернулись в главное меню:",
+        reply_markup=get_main_menu(role),
+    )
+
+
+# ================= ИГРА «АЛЬЯНС» =================
+@router.message(F.chat.type == "private", F.text == "⚔️ Альянс")
+async def open_alliance_menu(message: Message, state: FSMContext):
+    await state.clear()
+    if not await ensure_subscribed_message(message):
+        return
+    register_or_update_user(
+        message.from_user.id,
+        message.from_user.username,
+        message.from_user.full_name,
+        mark_started=True,
+    )
+    ensure_alliance_player(message.from_user.id)
+    role = get_role(message.from_user.id)
+    await message.answer(
+        "⚔️ <b>Добро пожаловать в игру «Альянс»!</b>\n\n"
+        "Развивайте своё королевство, отправляйтесь в походы за монетами, "
+        "улучшайте шахты и лесопилки, покупайте мощное оружие и броню!\n\n"
+        "Выберите действие в меню ниже:",
+        parse_mode="HTML",
+        reply_markup=get_alliance_menu(role),
+    )
+
+
+@router.message(F.chat.type == "private", F.text == "🧍 Персонаж")
+async def show_alliance_character(message: Message):
+    if not await ensure_subscribed_message(message):
+        return
+    register_or_update_user(
+        message.from_user.id,
+        message.from_user.username,
+        message.from_user.full_name,
+        mark_started=True,
+    )
+    player = get_alliance_player(message.from_user.id)
+    eq_a = player["equipped_armor"] or ""
+    if eq_a in ARMORS:
+        armor_str = f"{ARMORS[eq_a]['emoji']} {ARMORS[eq_a]['name']} (+{ARMORS[eq_a]['defense']} защ.)"
+    else:
+        armor_str = "Нет"
+
+    eq_w = player["equipped_weapon"] or ""
+    if eq_w in WEAPONS:
+        weapon_str = f"{WEAPONS[eq_w]['emoji']} {WEAPONS[eq_w]['name']} (+{WEAPONS[eq_w]['damage']} ур.)"
+    else:
+        weapon_str = "Кулаки (+0)"
+
+    total_def = get_total_defense(player)
+    total_dmg = get_total_damage(player)
+
+    text = (
+        "<b>🧍 Профиль персонажа «Альянс»</b>\n\n"
+        "<b>Характеристики:</b>\n"
+        f"• ⚡ Энергия: <b>{player['energy']} / {player['max_energy']}</b> "
+        f"<i>(10 ⚡ восстанавливаются 20 мин)</i>\n"
+        f"• ❤️ Здоровье: <b>{player['hp']} / {player['max_hp']}</b>\n"
+        f"• ⚔️ Урон: <b>{total_dmg}</b> (оружие: {weapon_str})\n"
+        f"• 🛡 Защита: <b>{total_def}</b> (броня: {armor_str})\n\n"
+        "<b>Ресурсы и валюта:</b>\n"
+        f"• 🪙 Монеты: <b>{player['coins']}</b>\n"
+        f"• 🪵 Дерево: <b>{player['wood']}</b>\n"
+        f"• 🧱 Камень: <b>{player['stone']}</b>\n"
+        f"• 🪨 Уголь: <b>{player['coal']}</b>\n"
+        f"• ⛓ Железо: <b>{player['iron']}</b>\n"
+        f"• 🔩 Сталь: <b>{player['steel']}</b>\n"
+        f"• 💎 Алмазы: <b>{player['diamonds']}</b>"
+    )
+    await message.answer(text, parse_mode="HTML")
+
+
+# --- ЗАРАБОТОК МОНЕТ (ПОХОД) ---
+def build_expedition_view(user_id: int) -> tuple[str, InlineKeyboardMarkup]:
+    player = get_alliance_player(user_id)
+    now_ts = int(time.time())
+    end_ts = player["expedition_end_ts"]
+    pending = player["expedition_pending_event"] or ""
+
+    if pending == "abandoned_city":
+        text = (
+            "<b>🏰 Итог похода: Заброшенный город!</b>\n\n"
+            "Во время экспедиции ваш отряд наткнулся на древний заброшенный город.\n"
+            "Вы можете рискнуть и войти внутрь:\n"
+            "• Найти сокровищницу: <b>от 10 до 50 монет</b> 💰\n"
+            "• Либо попасть в ловушку: <b>потеря от 0 до 15 монет</b> ⚠️\n\n"
+            "Или можно пройти мимо и вернуться без лишнего риска."
+        )
+        return text, get_city_event_keyboard()
+
+    if end_ts > 0 and now_ts >= end_ts:
+        text = (
+            "<b>🧭 Поход завершён!</b>\n\n"
+            "Ваш персонаж вернулся из экспедиции.\n"
+            "Нажмите кнопку ниже, чтобы узнать результаты похода!"
+        )
+        return text, get_expedition_keyboard("finished")
+
+    if end_ts > 0:
+        left = end_ts - now_ts
+        text = (
+            "<b>🧭 Персонаж находится в походе...</b>\n\n"
+            f"⏳ До возвращения отряда осталось: <b>{format_duration(left)}</b>.\n\n"
+            "По истечении 5 минут будет определён случайный исход похода."
+        )
+        return text, get_expedition_keyboard("in_progress")
+
+    text = (
+        "<b>🧭 Заработок монет — Поход</b>\n\n"
+        "Отправьтесь в поход, чтобы заработать внутриигровые монеты!\n\n"
+        "<b>Условия похода:</b>\n"
+        f"• Расход энергии: <b>{EXPEDITION_ENERGY_COST} ⚡</b> (у вас: <b>{player['energy']} / {player['max_energy']}</b>)\n"
+        "• Время похода: <b>5 минут</b>\n"
+        "• Восстановление энергии: <b>10 ⚡ восстанавливаются за 20 минут</b>\n\n"
+        "<b>Возможные исходы похода:</b>\n"
+        "• 👺 Убит гоблин — <b>+2–5 монет</b>\n"
+        "• 📦 Найдено сокровище — <b>+5–25 монет</b>\n"
+        "• 🛡 Помощь в защите деревни — <b>+5–10 монет</b>\n"
+        "• 🏰 Находка заброшенного города (функциональный интерактивный ивент с выбором!)\n\n"
+        "Готовы отправиться в путь?"
+    )
+    return text, get_expedition_keyboard("ready")
+
+
+@router.message(F.chat.type == "private", F.text.in_({"🧭 Заработок монет", "Заработок монет", "Поход", "🧭 Поход"}))
+async def show_expedition_screen(message: Message):
+    if not await ensure_subscribed_message(message):
+        return
+    text, kb = build_expedition_view(message.from_user.id)
+    await message.answer(text, parse_mode="HTML", reply_markup=kb)
+
+
+@router.callback_query(F.data == "al:expedition_refresh")
+async def cb_expedition_refresh(callback: CallbackQuery):
+    if not await is_subscribed(callback.from_user.id):
+        await callback.answer(f"Сначала подпишитесь на {REQUIRED_CHANNEL}!", show_alert=True)
+        return
+    text, kb = build_expedition_view(callback.from_user.id)
+    try:
+        await callback.message.edit_text(text, parse_mode="HTML", reply_markup=kb)
+    except Exception:
+        pass
+    await callback.answer()
+
+
+@router.callback_query(F.data == "al:expedition_start")
+async def cb_expedition_start(callback: CallbackQuery):
+    user_id = callback.from_user.id
+    if not await is_subscribed(user_id):
+        await callback.answer(f"Сначала подпишитесь на {REQUIRED_CHANNEL}!", show_alert=True)
+        return
+    player = get_alliance_player(user_id)
+    if player["expedition_end_ts"] > 0:
+        await callback.answer("Вы уже находитесь в походе!", show_alert=True)
+        return
+    if player["expedition_pending_event"]:
+        await callback.answer("Сначала завершите текущее событие похода!", show_alert=True)
+        return
+
+    if player["energy"] < EXPEDITION_ENERGY_COST:
+        await callback.answer(
+            f"❌ Недостаточно энергии! Нужно {EXPEDITION_ENERGY_COST} ⚡ (у вас {player['energy']} ⚡).\n"
+            f"Энергия восстанавливается: 10 ⚡ за 20 минут.",
+            show_alert=True,
+        )
+        return
+
+    now_ts = int(time.time())
+    end_ts = now_ts + EXPEDITION_DURATION_SECONDS
+    new_energy = player["energy"] - EXPEDITION_ENERGY_COST
+
+    with sqlite3.connect(DB_PATH) as conn:
+        conn.execute(
+            """
+            UPDATE alliance_players
+            SET energy = ?, expedition_end_ts = ?, expedition_pending_event = ''
+            WHERE user_id = ?
+            """,
+            (new_energy, end_ts, user_id),
+        )
+        conn.commit()
+
+    await callback.answer("🧭 Вы отправились в поход! Результат через 5 минут.", show_alert=True)
+    text, kb = build_expedition_view(user_id)
+    try:
+        await callback.message.edit_text(text, parse_mode="HTML", reply_markup=kb)
+    except Exception:
+        pass
+
+
+@router.callback_query(F.data == "al:expedition_claim")
+async def cb_expedition_claim(callback: CallbackQuery):
+    user_id = callback.from_user.id
+    if not await is_subscribed(user_id):
+        await callback.answer(f"Сначала подпишитесь на {REQUIRED_CHANNEL}!", show_alert=True)
+        return
+    player = get_alliance_player(user_id)
+    now_ts = int(time.time())
+    if player["expedition_end_ts"] <= 0 or now_ts < player["expedition_end_ts"]:
+        await callback.answer("Поход ещё не завершён!", show_alert=True)
+        return
+
+    # Выбираем случайный исход
+    # 35% гоблин, 25% сокровище, 25% защита деревни, 15% заброшенный город
+    roll = random.random() * 100
+    if roll < 35:
+        coins_gain = random.randint(2, 5)
+        with sqlite3.connect(DB_PATH) as conn:
+            conn.execute(
+                "UPDATE alliance_players SET expedition_end_ts = 0, expedition_pending_event = '' WHERE user_id = ?",
+                (user_id,),
+            )
+            conn.commit()
+        add_coins(user_id, coins_gain, reason="Поход: убит гоблин")
+        p_now = get_alliance_player(user_id)
+        text = (
+            "<b>👺 Итоги похода: Убит гоблин!</b>\n\n"
+            "На лесной тропе ваш отряд столкнулся с гоблином-разбойником и успешно одолел его!\n"
+            f"• Награда: <b>+{coins_gain} монет</b>\n"
+            f"• Ваш баланс: <b>{p_now['coins']} монет</b>"
+        )
+        kb = get_expedition_keyboard("ready")
+    elif roll < 60:
+        coins_gain = random.randint(5, 25)
+        with sqlite3.connect(DB_PATH) as conn:
+            conn.execute(
+                "UPDATE alliance_players SET expedition_end_ts = 0, expedition_pending_event = '' WHERE user_id = ?",
+                (user_id,),
+            )
+            conn.commit()
+        add_coins(user_id, coins_gain, reason="Поход: найдено сокровище")
+        p_now = get_alliance_player(user_id)
+        text = (
+            "<b>📦 Итоги похода: Найдено сокровище!</b>\n\n"
+            "В тайнике под корнями векового дуба вы обнаружили сундук с древними монетами!\n"
+            f"• Награда: <b>+{coins_gain} монет</b>\n"
+            f"• Ваш баланс: <b>{p_now['coins']} монет</b>"
+        )
+        kb = get_expedition_keyboard("ready")
+    elif roll < 85:
+        coins_gain = random.randint(5, 10)
+        with sqlite3.connect(DB_PATH) as conn:
+            conn.execute(
+                "UPDATE alliance_players SET expedition_end_ts = 0, expedition_pending_event = '' WHERE user_id = ?",
+                (user_id,),
+            )
+            conn.commit()
+        add_coins(user_id, coins_gain, reason="Поход: защита деревни")
+        p_now = get_alliance_player(user_id)
+        text = (
+            "<b>🛡 Итоги похода: Помощь в защите деревни!</b>\n\n"
+            "Вы помогли местным жителям отразить набег диких зверей. В благодарность старейшина щедро наградил вас.\n"
+            f"• Награда: <b>+{coins_gain} монет</b>\n"
+            f"• Ваш баланс: <b>{p_now['coins']} монет</b>"
+        )
+        kb = get_expedition_keyboard("ready")
+    else:
+        # Интерактивное событие: Заброшенный город
+        with sqlite3.connect(DB_PATH) as conn:
+            conn.execute(
+                "UPDATE alliance_players SET expedition_end_ts = 0, expedition_pending_event = 'abandoned_city' WHERE user_id = ?",
+                (user_id,),
+            )
+            conn.commit()
+        text = (
+            "<b>🏰 Особое событие: Заброшенный город!</b>\n\n"
+            "В тумане показались руины забытого города. Здесь можно сорвать куш или угодить в ловушку:\n"
+            "• Найти казну: <b>от 10 до 50 монет</b> 💰\n"
+            "• Наткнуться на ловушку: <b>потеря от 0 до 15 монет</b> ⚠️\n\n"
+            "Что решите сделать?"
+        )
+        kb = get_city_event_keyboard()
+
+    try:
+        await callback.message.edit_text(text, parse_mode="HTML", reply_markup=kb)
+    except Exception:
+        pass
+    await callback.answer()
+
+
+@router.callback_query(F.data == "al:city_enter")
+async def cb_city_enter(callback: CallbackQuery):
+    user_id = callback.from_user.id
+    if not await is_subscribed(user_id):
+        await callback.answer(f"Сначала подпишитесь на {REQUIRED_CHANNEL}!", show_alert=True)
+        return
+    player = get_alliance_player(user_id)
+    if player["expedition_pending_event"] != "abandoned_city":
+        await callback.answer("Событие уже завершено.", show_alert=True)
+        return
+
+    with sqlite3.connect(DB_PATH) as conn:
+        conn.execute("UPDATE alliance_players SET expedition_pending_event = '' WHERE user_id = ?", (user_id,))
+        conn.commit()
+
+    # 50% найти клад (10-50 монет), 50% ловушка (потеря 0-15 монет)
+    if random.random() < 0.5:
+        gain = random.randint(10, 50)
+        add_coins(user_id, gain, reason="Заброшенный город: сокровище")
+        p_now = get_alliance_player(user_id)
+        text = (
+            "<b>🎉 Успех в Заброшенном городе!</b>\n\n"
+            "Вы аккуратно обошли старые механизмы и нашли тайную казну правителя!\n"
+            f"• Получено: <b>+{gain} монет</b>\n"
+            f"• Баланс монет: <b>{p_now['coins']}</b>"
+        )
+    else:
+        loss = random.randint(0, 15)
+        add_coins(user_id, -loss, reason="Заброшенный город: ловушка")
+        p_now = get_alliance_player(user_id)
+        if loss > 0:
+            text = (
+                "<b>💥 Ловушка в Заброшенном городе!</b>\n\n"
+                "Под вашей ногой щёлкнула плита, и часть золота высыпалась в глубокую расщелину!\n"
+                f"• Потеряно: <b>-{loss} монет</b>\n"
+                f"• Баланс монет: <b>{p_now['coins']}</b>"
+            )
+        else:
+            text = (
+                "<b>💨 Ловушка сработала, но вы увернулись!</b>\n\n"
+                "Стрелы пролетели в сантиметре от вас. Вы не потеряли монет, но и сокровищ не нашли.\n"
+                f"• Баланс монет: <b>{p_now['coins']}</b>"
+            )
+
+    try:
+        await callback.message.edit_text(text, parse_mode="HTML", reply_markup=get_expedition_keyboard("ready"))
+    except Exception:
+        pass
+    await callback.answer()
+
+
+@router.callback_query(F.data == "al:city_pass")
+async def cb_city_pass(callback: CallbackQuery):
+    user_id = callback.from_user.id
+    if not await is_subscribed(user_id):
+        await callback.answer(f"Сначала подпишитесь на {REQUIRED_CHANNEL}!", show_alert=True)
+        return
+    player = get_alliance_player(user_id)
+    if player["expedition_pending_event"] != "abandoned_city":
+        await callback.answer("Событие уже завершено.", show_alert=True)
+        return
+
+    with sqlite3.connect(DB_PATH) as conn:
+        conn.execute("UPDATE alliance_players SET expedition_pending_event = '' WHERE user_id = ?", (user_id,))
+        conn.commit()
+
+    text = (
+        "<b>🚶 Вы прошли мимо заброшенного города</b>\n\n"
+        "Вы решили не рисковать отрядом и благополучно вернулись в лагерь. "
+        "Ваши ресурсы и монеты остались в полной сохранности!"
+    )
+    try:
+        await callback.message.edit_text(text, parse_mode="HTML", reply_markup=get_expedition_keyboard("ready"))
+    except Exception:
+        pass
+    await callback.answer()
+
+
+# --- КОРОЛЕВСТВО ---
+def build_kingdom_view(player) -> tuple[str, InlineKeyboardMarkup]:
+    sw_lvl = player["sawmill_level"]
+    mn_lvl = player["mine_level"]
+    fg_lvl = player["forge_level"]
+
+    sw_info = f"ур. {sw_lvl}/{MAX_BUILDING_LEVEL} ({get_sawmill_yield(sw_lvl)} дер. / 5 мин)" if sw_lvl > 0 else "не построена"
+    mn_info = f"ур. {mn_lvl}/{MAX_BUILDING_LEVEL} (множитель x{get_mine_mult(mn_lvl)})" if mn_lvl > 0 else "не построена"
+    if fg_lvl > 0:
+        lo, hi = get_forge_output_range(fg_lvl)
+        fg_info = f"ур. {fg_lvl}/{MAX_BUILDING_LEVEL} ({lo}-{hi} стали / 5 мин)"
+    else:
+        fg_info = "не построена"
+
+    text = (
+        "<b>🏰 Ваше королевство</b>\n\n"
+        f"• 🪓 <b>Лесопилка</b> — {sw_info}\n"
+        f"• ⛏ <b>Шахта</b> — {mn_info}\n"
+        f"• 🔥 <b>Кузница</b> — {fg_info}\n\n"
+        "<b>Баланс ресурсов:</b>\n"
+        f"🪙 {player['coins']} | 🪵 {player['wood']} | 🧱 {player['stone']} | "
+        f"🪨 {player['coal']} | ⛓ {player['iron']} | 🔩 {player['steel']} | 💎 {player['diamonds']}\n\n"
+        "Выберите здание или магазин:"
+    )
+    return text, get_kingdom_keyboard(player)
+
+
+@router.message(F.chat.type == "private", F.text == "🏰 Королевство")
+async def show_kingdom(message: Message):
+    if not await ensure_subscribed_message(message):
+        return
+    player = get_alliance_player(message.from_user.id)
+    text, kb = build_kingdom_view(player)
+    await message.answer(text, parse_mode="HTML", reply_markup=kb)
+
+
+@router.callback_query(F.data == "al:kingdom")
+async def cb_kingdom(callback: CallbackQuery):
+    if not await is_subscribed(callback.from_user.id):
+        await callback.answer(f"Сначала подпишитесь на {REQUIRED_CHANNEL}!", show_alert=True)
+        return
+    player = get_alliance_player(callback.from_user.id)
+    text, kb = build_kingdom_view(player)
+    try:
+        await callback.message.edit_text(text, parse_mode="HTML", reply_markup=kb)
+    except Exception:
+        pass
+    await callback.answer()
+
+
+# --- ЛЕСОПИЛКА ---
+def build_sawmill_view(user_id: int) -> tuple[str, InlineKeyboardMarkup]:
+    player = get_alliance_player(user_id)
+    lvl = player["sawmill_level"]
+    rows = []
+
+    if lvl == 0:
+        cost = get_sawmill_cost(1)
+        text = (
+            "<b>🪓 Лесопилка</b> (не построена)\n\n"
+            "Работает автоматически и добывает дерево каждые 5 минут.\n"
+            f"• Скорость на 1 уровне: <b>1 дерево / 5 мин</b>\n"
+            f"• Цена постройки (ур. 1): <b>{format_cost(cost)}</b>\n"
+            f"• Ваши монеты: <b>{player['coins']}</b>\n\n"
+            "Каждый следующий уровень увеличивает стоимость и добычу на 100% (×2)."
+        )
+        rows.append([InlineKeyboardButton(text=f"🔨 Построить ({format_cost(cost)})", callback_data="al:sawmill_upgrade")])
+    else:
+        rate = get_sawmill_yield(lvl)
+        now_ts = int(time.time())
+        last_ts = player["sawmill_last_collect"] or now_ts
+        elapsed = max(0, now_ts - last_ts)
+        cycles = elapsed // SAWMILL_CYCLE_SECONDS
+        ready_wood = cycles * rate
+        next_in = SAWMILL_CYCLE_SECONDS - (elapsed % SAWMILL_CYCLE_SECONDS)
+
+        text = (
+            f"<b>🪓 Лесопилка</b> (ур. {lvl}/{MAX_BUILDING_LEVEL})\n\n"
+            f"• Добыча: <b>{rate} дер. / 5 мин</b>\n"
+            f"• Готово к сбору: <b>{ready_wood} дер.</b>\n"
+            f"• Следующее дерево через: <b>{format_duration(next_in)}</b>\n"
+            f"• Ваши ресурсы: 🪙 {player['coins']} | 🪵 {player['wood']}"
+        )
+        if ready_wood > 0:
+            rows.append([InlineKeyboardButton(text=f"🪵 Собрать дерево (+{ready_wood})", callback_data="al:sawmill_collect")])
+        else:
+            rows.append([InlineKeyboardButton(text="🔄 Обновить", callback_data="al:sawmill")])
+
+        if lvl < MAX_BUILDING_LEVEL:
+            cost = get_sawmill_cost(lvl + 1)
+            text += (
+                f"\n\n<b>Улучшение до ур. {lvl + 1}:</b>\n"
+                f"• Добыча станет: <b>{get_sawmill_yield(lvl + 1)} дер. / 5 мин</b>\n"
+                f"• Стоимость: <b>{format_cost(cost)}</b>"
+            )
+            rows.append([InlineKeyboardButton(text=f"⬆️ Улучшить ({format_cost(cost)})", callback_data="al:sawmill_upgrade")])
+        else:
+            text += "\n\n✅ Достигнут максимальный уровень (10)!"
+
+    rows.append([InlineKeyboardButton(text="⬅️ Назад в королевство", callback_data="al:kingdom")])
+    return text, InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+@router.callback_query(F.data == "al:sawmill")
+async def cb_sawmill(callback: CallbackQuery):
+    if not await is_subscribed(callback.from_user.id):
+        await callback.answer(f"Сначала подпишитесь на {REQUIRED_CHANNEL}!", show_alert=True)
+        return
+    text, kb = build_sawmill_view(callback.from_user.id)
+    try:
+        await callback.message.edit_text(text, parse_mode="HTML", reply_markup=kb)
+    except Exception:
+        pass
+    await callback.answer()
+
+
+@router.callback_query(F.data == "al:sawmill_collect")
+async def cb_sawmill_collect(callback: CallbackQuery):
+    if not await is_subscribed(callback.from_user.id):
+        await callback.answer(f"Сначала подпишитесь на {REQUIRED_CHANNEL}!", show_alert=True)
+        return
+    gain, _ = collect_sawmill_if_ready(callback.from_user.id)
+    if gain > 0:
+        await callback.answer(f"🪵 Собрано +{gain} дерева!", show_alert=True)
+    else:
+        await callback.answer("Пока нечего собирать, подождите.", show_alert=True)
+    text, kb = build_sawmill_view(callback.from_user.id)
+    try:
+        await callback.message.edit_text(text, parse_mode="HTML", reply_markup=kb)
+    except Exception:
+        pass
+
+
+@router.callback_query(F.data == "al:sawmill_upgrade")
+async def cb_sawmill_upgrade(callback: CallbackQuery):
+    user_id = callback.from_user.id
+    if not await is_subscribed(user_id):
+        await callback.answer(f"Сначала подпишитесь на {REQUIRED_CHANNEL}!", show_alert=True)
+        return
+    player = get_alliance_player(user_id)
+    lvl = player["sawmill_level"]
+    if lvl >= MAX_BUILDING_LEVEL:
+        await callback.answer("Достигнут максимальный уровень!", show_alert=True)
+        return
+
+    collected = 0
+    if lvl > 0:
+        collected, _ = collect_sawmill_if_ready(user_id)
+
+    target_lvl = lvl + 1
+    cost = get_sawmill_cost(target_lvl)
+    deduct = {k: -v for k, v in cost.items()}
+    reason = f"Постройка лесопилки ур. {target_lvl}" if lvl == 0 else f"Улучшение лесопилки до ур. {target_lvl}"
+    if not modify_resources(user_id, deduct, reason=reason):
+        await callback.answer(f"❌ Недостаточно ресурсов! Нужно: {format_cost(cost)}.", show_alert=True)
+        return
+
+    now_ts = int(time.time())
+    with sqlite3.connect(DB_PATH) as conn:
+        if lvl == 0:
+            conn.execute(
+                "UPDATE alliance_players SET sawmill_level = ?, sawmill_last_collect = ? WHERE user_id = ?",
+                (target_lvl, now_ts, user_id),
+            )
+        else:
+            conn.execute(
+                "UPDATE alliance_players SET sawmill_level = ? WHERE user_id = ?",
+                (target_lvl, user_id),
+            )
+        conn.commit()
+
+    extra = f" (автосбор: +{collected} дер.)" if collected > 0 else ""
+    await callback.answer(f"✅ Лесопилка улучшена до ур. {target_lvl}!{extra}", show_alert=True)
+    text, kb = build_sawmill_view(user_id)
+    try:
+        await callback.message.edit_text(text, parse_mode="HTML", reply_markup=kb)
+    except Exception:
+        pass
+
+
+# --- ШАХТА ---
+def build_mine_view(user_id: int) -> tuple[str, InlineKeyboardMarkup]:
+    player = get_alliance_player(user_id)
+    lvl = player["mine_level"]
+    rows = []
+
+    if lvl == 0:
+        cost = get_mine_cost(1)
+        text = (
+            "<b>⛏ Шахта</b> (не построена)\n\n"
+            "В шахту можно спускаться раз в 15 минут.\n"
+            "<b>Возможная добыча (ур. 1):</b>\n"
+            "• 🪨 Уголь (3–10 шт.) — 35%\n"
+            "• 🧱 Камень (3–10 шт.) — 35%\n"
+            "• ⛓ Железо (2–5 шт.) — 20%\n"
+            "• 💎 Алмаз (1 шт.) — 10%\n\n"
+            "С <b>3 уровня</b> можно добывать выбранный ресурс, но шанс снижается в 2 раза.\n"
+            f"• Цена постройки (ур. 1): <b>{format_cost(cost)}</b>\n"
+            f"• Ваши ресурсы: 🪙 {player['coins']} | 🪵 {player['wood']}"
+        )
+        rows.append([InlineKeyboardButton(text=f"🔨 Построить ({format_cost(cost)})", callback_data="al:mine_upgrade")])
+    else:
+        mult = get_mine_mult(lvl)
+        now_ts = int(time.time())
+        remaining = max(0, MINE_COOLDOWN_SECONDS - (now_ts - player["mine_last_use"]))
+
+        text = (
+            f"<b>⛏ Шахта</b> (ур. {lvl}/{MAX_BUILDING_LEVEL}, множитель ×{mult})\n\n"
+            "<b>Случайная добыча:</b>\n"
+            f"• 🪨 Уголь ({3*mult}–{10*mult} шт.) — 35%\n"
+            f"• 🧱 Камень ({3*mult}–{10*mult} шт.) — 35%\n"
+            f"• ⛓ Железо ({2*mult}–{5*mult} шт.) — 20%\n"
+            f"• 💎 Алмаз ({1*mult} шт.) — 10%\n\n"
+        )
+        if remaining > 0:
+            text += f"⏳ Следующий спуск доступен через: <b>{format_duration(remaining)}</b>\n"
+            rows.append([InlineKeyboardButton(text="🔄 Обновить таймер", callback_data="al:mine")])
+        else:
+            text += "✅ <b>Можно спуститься в шахту!</b>\n"
+            rows.append([InlineKeyboardButton(text="⛏ Спуститься (случайный ресурс)", callback_data="al:mine_dig:random")])
+            if lvl >= 3:
+                text += "\n<b>Выбор ресурса (с ур. 3, шанс ÷2):</b>"
+                rows.append([
+                    InlineKeyboardButton(text="🪨 Уголь (17.5%)", callback_data="al:mine_dig:coal"),
+                    InlineKeyboardButton(text="🧱 Камень (17.5%)", callback_data="al:mine_dig:stone"),
+                ])
+                rows.append([
+                    InlineKeyboardButton(text="⛓ Железо (10%)", callback_data="al:mine_dig:iron"),
+                    InlineKeyboardButton(text="💎 Алмаз (5%)", callback_data="al:mine_dig:diamonds"),
+                ])
+            else:
+                text += "\n🔒 Целевая добыча выбранного ресурса откроется на <b>3 уровне</b>."
+
+        if lvl < MAX_BUILDING_LEVEL:
+            cost = get_mine_cost(lvl + 1)
+            text += (
+                f"\n\n<b>Улучшение до ур. {lvl + 1}:</b>\n"
+                f"• Множитель добычи станет: <b>×{get_mine_mult(lvl + 1)}</b>\n"
+                f"• Стоимость: <b>{format_cost(cost)}</b>"
+            )
+            rows.append([InlineKeyboardButton(text=f"⬆️ Улучшить ({format_cost(cost)})", callback_data="al:mine_upgrade")])
+        else:
+            text += "\n\n✅ Достигнут максимальный уровень (10)!"
+
+    rows.append([InlineKeyboardButton(text="⬅️ Назад в королевство", callback_data="al:kingdom")])
+    return text, InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+@router.callback_query(F.data == "al:mine")
+async def cb_mine(callback: CallbackQuery):
+    if not await is_subscribed(callback.from_user.id):
+        await callback.answer(f"Сначала подпишитесь на {REQUIRED_CHANNEL}!", show_alert=True)
+        return
+    text, kb = build_mine_view(callback.from_user.id)
+    try:
+        await callback.message.edit_text(text, parse_mode="HTML", reply_markup=kb)
+    except Exception:
+        pass
+    await callback.answer()
+
+
+@router.callback_query(F.data.startswith("al:mine_dig:"))
+async def cb_mine_dig(callback: CallbackQuery):
+    user_id = callback.from_user.id
+    if not await is_subscribed(user_id):
+        await callback.answer(f"Сначала подпишитесь на {REQUIRED_CHANNEL}!", show_alert=True)
+        return
+    mode = callback.data.split(":")[2]
+    player = get_alliance_player(user_id)
+    lvl = player["mine_level"]
+    if lvl <= 0:
+        await callback.answer("Сначала постройте шахту!", show_alert=True)
+        return
+
+    now_ts = int(time.time())
+    remaining = max(0, MINE_COOLDOWN_SECONDS - (now_ts - player["mine_last_use"]))
+    if remaining > 0:
+        await callback.answer(f"⏳ Шахта на перезарядке! Осталось: {format_duration(remaining)}", show_alert=True)
+        return
+
+    if mode != "random":
+        if lvl < 3:
+            await callback.answer("Целевая добыча открывается с 3 уровня шахты!", show_alert=True)
+            return
+        if mode not in MINE_RESOURCES:
+            await callback.answer("Неверный ресурс.", show_alert=True)
+            return
+
+    mult = get_mine_mult(lvl)
+    with sqlite3.connect(DB_PATH) as conn:
+        conn.execute("UPDATE alliance_players SET mine_last_use = ? WHERE user_id = ?", (now_ts, user_id))
+        conn.commit()
+
+    if mode == "random":
+        r = random.random() * 100
+        if r < 35:
+            res_key = "coal"
+        elif r < 70:
+            res_key = "stone"
+        elif r < 90:
+            res_key = "iron"
+        else:
+            res_key = "diamonds"
+        info = MINE_RESOURCES[res_key]
+        amount = random.randint(info["min"], info["max"]) * mult
+        modify_resources(user_id, {res_key: amount})
+        result_msg = f"⛏ Вы добыли: {info['emoji']} {info['name']} — +{amount} шт.!"
+    else:
+        info = MINE_RESOURCES[mode]
+        chance = info["chance"] / 2.0
+        if random.random() * 100 < chance:
+            amount = random.randint(info["min"], info["max"]) * mult
+            modify_resources(user_id, {mode: amount})
+            result_msg = f"🎉 Удача ({chance}%): {info['emoji']} {info['name']} — +{amount} шт.!"
+        else:
+            result_msg = f"😔 Неудача! Ресурс «{info['name']}» не найден (шанс был {chance}%)."
+
+    await callback.answer(result_msg, show_alert=True)
+    text, kb = build_mine_view(user_id)
+    try:
+        await callback.message.edit_text(text, parse_mode="HTML", reply_markup=kb)
+    except Exception:
+        pass
+
+
+@router.callback_query(F.data == "al:mine_upgrade")
+async def cb_mine_upgrade(callback: CallbackQuery):
+    user_id = callback.from_user.id
+    if not await is_subscribed(user_id):
+        await callback.answer(f"Сначала подпишитесь на {REQUIRED_CHANNEL}!", show_alert=True)
+        return
+    player = get_alliance_player(user_id)
+    lvl = player["mine_level"]
+    if lvl >= MAX_BUILDING_LEVEL:
+        await callback.answer("Достигнут максимальный уровень!", show_alert=True)
+        return
+
+    target_lvl = lvl + 1
+    cost = get_mine_cost(target_lvl)
+    deduct = {k: -v for k, v in cost.items()}
+    reason = f"Постройка шахты ур. {target_lvl}" if lvl == 0 else f"Улучшение шахты до ур. {target_lvl}"
+    if not modify_resources(user_id, deduct, reason=reason):
+        await callback.answer(f"❌ Недостаточно ресурсов! Нужно: {format_cost(cost)}.", show_alert=True)
+        return
+
+    with sqlite3.connect(DB_PATH) as conn:
+        conn.execute("UPDATE alliance_players SET mine_level = ? WHERE user_id = ?", (target_lvl, user_id))
+        conn.commit()
+
+    await callback.answer(f"✅ Шахта улучшена до ур. {target_lvl}!", show_alert=True)
+    text, kb = build_mine_view(user_id)
+    try:
+        await callback.message.edit_text(text, parse_mode="HTML", reply_markup=kb)
+    except Exception:
+        pass
+
+
+# --- КУЗНИЦА ---
+def build_forge_view(user_id: int) -> tuple[str, InlineKeyboardMarkup]:
+    player = get_alliance_player(user_id)
+    lvl = player["forge_level"]
+    rows = []
+
+    if lvl == 0:
+        cost = get_forge_cost(1)
+        text = (
+            "<b>🔥 Кузница</b> (не построена)\n\n"
+            "Переплавляет уголь и железо в сталь за 5 минут.\n"
+            "• На 1 уровне: <b>6 угля + 3 железа → 1–2 стали</b>\n"
+            f"• Цена постройки (ур. 1): <b>{format_cost(cost)}</b>\n"
+            f"• Ваши ресурсы: 🪙 {player['coins']} | 🪵 {player['wood']} | 🪨 {player['coal']}"
+        )
+        rows.append([InlineKeyboardButton(text=f"🔨 Построить ({format_cost(cost)})", callback_data="al:forge_upgrade")])
+    else:
+        inputs = get_forge_inputs(lvl)
+        lo, hi = get_forge_output_range(lvl)
+        now_ts = int(time.time())
+        end_ts = player["forge_end_ts"]
+        pending = player["forge_pending_steel"]
+
+        text = (
+            f"<b>🔥 Кузница</b> (ур. {lvl}/{MAX_BUILDING_LEVEL})\n\n"
+            f"• Рецепт плавки: <b>{inputs['coal']} угля + {inputs['iron']} железа → {lo}–{hi} стали</b> (5 мин)\n"
+            f"• Ваши ресурсы: 🪙 {player['coins']} | 🪵 {player['wood']} | 🪨 {player['coal']} | "
+            f"⛓ {player['iron']} | 🔩 {player['steel']}\n\n"
+        )
+        if end_ts > 0 and now_ts >= end_ts:
+            text += f"✅ <b>Плавка завершена!</b> Готово к получению: <b>{pending} стали</b>."
+            rows.append([InlineKeyboardButton(text=f"🔩 Забрать сталь (+{pending})", callback_data="al:forge_collect")])
+        elif end_ts > 0:
+            left = end_ts - now_ts
+            text += f"⏳ Идёт плавка... Осталось: <b>{format_duration(left)}</b>."
+            rows.append([InlineKeyboardButton(text="🔄 Обновить таймер", callback_data="al:forge")])
+        else:
+            text += "Кузница свободна и готова к плавке."
+            rows.append([InlineKeyboardButton(text="🔥 Начать плавку", callback_data="al:forge_smelt")])
+
+        if lvl < MAX_BUILDING_LEVEL:
+            cost = get_forge_cost(lvl + 1)
+            n_in = get_forge_inputs(lvl + 1)
+            n_lo, n_hi = get_forge_output_range(lvl + 1)
+            text += (
+                f"\n\n<b>Улучшение до ур. {lvl + 1}:</b>\n"
+                f"• Вместимость: <b>{n_in['coal']} угля + {n_in['iron']} железа → {n_lo}–{n_hi} стали</b>\n"
+                f"• Стоимость: <b>{format_cost(cost)}</b>"
+            )
+            rows.append([InlineKeyboardButton(text=f"⬆️ Улучшить ({format_cost(cost)})", callback_data="al:forge_upgrade")])
+        else:
+            text += "\n\n✅ Достигнут максимальный уровень (10)!"
+
+    rows.append([InlineKeyboardButton(text="⬅️ Назад в королевство", callback_data="al:kingdom")])
+    return text, InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+@router.callback_query(F.data == "al:forge")
+async def cb_forge(callback: CallbackQuery):
+    if not await is_subscribed(callback.from_user.id):
+        await callback.answer(f"Сначала подпишитесь на {REQUIRED_CHANNEL}!", show_alert=True)
+        return
+    text, kb = build_forge_view(callback.from_user.id)
+    try:
+        await callback.message.edit_text(text, parse_mode="HTML", reply_markup=kb)
+    except Exception:
+        pass
+    await callback.answer()
+
+
+@router.callback_query(F.data == "al:forge_smelt")
+async def cb_forge_smelt(callback: CallbackQuery):
+    user_id = callback.from_user.id
+    if not await is_subscribed(user_id):
+        await callback.answer(f"Сначала подпишитесь на {REQUIRED_CHANNEL}!", show_alert=True)
+        return
+    player = get_alliance_player(user_id)
+    lvl = player["forge_level"]
+    if lvl <= 0:
+        await callback.answer("Сначала постройте кузницу!", show_alert=True)
+        return
+    if player["forge_end_ts"] > 0:
+        await callback.answer("Кузница уже занята плавкой!", show_alert=True)
+        return
+
+    inputs = get_forge_inputs(lvl)
+    deduct = {"coal": -inputs["coal"], "iron": -inputs["iron"]}
+    if not modify_resources(user_id, deduct):
+        await callback.answer(
+            f"❌ Недостаточно ресурсов! Нужно: {format_cost(inputs)}.",
+            show_alert=True,
+        )
+        return
+
+    lo, hi = get_forge_output_range(lvl)
+    steel_out = random.randint(lo, hi)
+    end_ts = int(time.time()) + FORGE_SMELT_SECONDS
+    with sqlite3.connect(DB_PATH) as conn:
+        conn.execute(
+            "UPDATE alliance_players SET forge_end_ts = ?, forge_pending_steel = ? WHERE user_id = ?",
+            (end_ts, steel_out, user_id),
+        )
+        conn.commit()
+
+    await callback.answer("🔥 Плавка началась! Забрать сталь можно через 5 минут.", show_alert=True)
+    text, kb = build_forge_view(user_id)
+    try:
+        await callback.message.edit_text(text, parse_mode="HTML", reply_markup=kb)
+    except Exception:
+        pass
+
+
+@router.callback_query(F.data == "al:forge_collect")
+async def cb_forge_collect(callback: CallbackQuery):
+    user_id = callback.from_user.id
+    if not await is_subscribed(user_id):
+        await callback.answer(f"Сначала подпишитесь на {REQUIRED_CHANNEL}!", show_alert=True)
+        return
+    player = get_alliance_player(user_id)
+    now_ts = int(time.time())
+    if player["forge_end_ts"] <= 0 or now_ts < player["forge_end_ts"]:
+        await callback.answer("Сталь ещё не готова!", show_alert=True)
+        return
+
+    gain = player["forge_pending_steel"]
+    with sqlite3.connect(DB_PATH) as conn:
+        conn.execute(
+            "UPDATE alliance_players SET steel = steel + ?, forge_end_ts = 0, forge_pending_steel = 0 WHERE user_id = ?",
+            (gain, user_id),
+        )
+        conn.commit()
+
+    await callback.answer(f"🔩 Получено +{gain} стали!", show_alert=True)
+    text, kb = build_forge_view(user_id)
+    try:
+        await callback.message.edit_text(text, parse_mode="HTML", reply_markup=kb)
+    except Exception:
+        pass
+
+
+@router.callback_query(F.data == "al:forge_upgrade")
+async def cb_forge_upgrade(callback: CallbackQuery):
+    user_id = callback.from_user.id
+    if not await is_subscribed(user_id):
+        await callback.answer(f"Сначала подпишитесь на {REQUIRED_CHANNEL}!", show_alert=True)
+        return
+    player = get_alliance_player(user_id)
+    lvl = player["forge_level"]
+    if lvl >= MAX_BUILDING_LEVEL:
+        await callback.answer("Достигнут максимальный уровень!", show_alert=True)
+        return
+    if player["forge_end_ts"] > 0:
+        await callback.answer("Дождитесь окончания текущей плавки и заберите сталь!", show_alert=True)
+        return
+
+    target_lvl = lvl + 1
+    cost = get_forge_cost(target_lvl)
+    deduct = {k: -v for k, v in cost.items()}
+    reason = f"Постройка кузницы ур. {target_lvl}" if lvl == 0 else f"Улучшение кузницы до ур. {target_lvl}"
+    if not modify_resources(user_id, deduct, reason=reason):
+        await callback.answer(f"❌ Недостаточно ресурсов! Нужно: {format_cost(cost)}.", show_alert=True)
+        return
+
+    with sqlite3.connect(DB_PATH) as conn:
+        conn.execute("UPDATE alliance_players SET forge_level = ? WHERE user_id = ?", (target_lvl, user_id))
+        conn.commit()
+
+    await callback.answer(f"✅ Кузница улучшена до ур. {target_lvl}!", show_alert=True)
+    text, kb = build_forge_view(user_id)
+    try:
+        await callback.message.edit_text(text, parse_mode="HTML", reply_markup=kb)
+    except Exception:
+        pass
+
+
+# --- МАГАЗИН ОРУЖИЯ И БРОНИ ---
+def build_shop_view(user_id: int) -> tuple[str, InlineKeyboardMarkup]:
+    player = get_alliance_player(user_id)
+    owned_a = get_owned_armors(player)
+    eq_a = player["equipped_armor"] or ""
+    owned_w = get_owned_weapons(player)
+    eq_w = player["equipped_weapon"] or ""
+
+    lines = [
+        "<b>🛡 Магазин оружия и брони</b>\n",
+        f"Ваши ресурсы: 🪙 {player['coins']} | 🪵 {player['wood']} | 🔩 {player['steel']} | 💎 {player['diamonds']}\n",
+        "<b>🛡 Броня:</b>",
+    ]
+    rows = []
+    for key, data in ARMORS.items():
+        status = ""
+        if key == eq_a:
+            status = " (надета ✅)"
+        elif key in owned_a:
+            status = " (куплена)"
+        lines.append(
+            f"• {data['emoji']} <b>{data['name']}</b> — +{data['defense']} к защите{status}\n"
+            f"  Цена: {format_cost(data['cost'])}"
+        )
+        if key == eq_a:
+            rows.append([InlineKeyboardButton(text=f"✅ {data['name']} (надета)", callback_data=f"al:armor_eq:{key}")])
+        elif key in owned_a:
+            rows.append([InlineKeyboardButton(text=f"👕 Надеть: {data['name']}", callback_data=f"al:armor_eq:{key}")])
+        else:
+            rows.append([InlineKeyboardButton(text=f"🛒 Купить: {data['name']}", callback_data=f"al:armor_buy:{key}")])
+
+    lines.append("\n<b>⚔️ Оружие:</b>")
+    for key, data in WEAPONS.items():
+        status = ""
+        if key == eq_w:
+            status = " (экипировано ✅)"
+        elif key in owned_w:
+            status = " (куплено)"
+        lines.append(
+            f"• {data['emoji']} <b>{data['name']}</b> — +{data['damage']} к урону{status}\n"
+            f"  Цена: {format_cost(data['cost'])}"
+        )
+        if key == eq_w:
+            rows.append([InlineKeyboardButton(text=f"✅ {data['name']} (экипировано)", callback_data=f"al:weapon_eq:{key}")])
+        elif key in owned_w:
+            rows.append([InlineKeyboardButton(text=f"🗡 Взять: {data['name']}", callback_data=f"al:weapon_eq:{key}")])
+        else:
+            rows.append([InlineKeyboardButton(text=f"🛒 Купить: {data['name']}", callback_data=f"al:weapon_buy:{key}")])
+
+    rows.append([InlineKeyboardButton(text="⬅️ Назад в королевство", callback_data="al:kingdom")])
+    return "\n".join(lines), InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+@router.callback_query(F.data == "al:shop")
+async def cb_shop(callback: CallbackQuery):
+    if not await is_subscribed(callback.from_user.id):
+        await callback.answer(f"Сначала подпишитесь на {REQUIRED_CHANNEL}!", show_alert=True)
+        return
+    text, kb = build_shop_view(callback.from_user.id)
+    try:
+        await callback.message.edit_text(text, parse_mode="HTML", reply_markup=kb)
+    except Exception:
+        pass
+    await callback.answer()
+
+
+@router.callback_query(F.data.startswith("al:armor_buy:"))
+async def cb_armor_buy(callback: CallbackQuery):
+    user_id = callback.from_user.id
+    if not await is_subscribed(user_id):
+        await callback.answer(f"Сначала подпишитесь на {REQUIRED_CHANNEL}!", show_alert=True)
+        return
+    armor_key = callback.data.split(":")[2]
+    if armor_key not in ARMORS:
+        await callback.answer("Неизвестная броня.", show_alert=True)
+        return
+
+    player = get_alliance_player(user_id)
+    owned = get_owned_armors(player)
+    if armor_key in owned:
+        await callback.answer("Эта броня уже куплена!", show_alert=True)
+        return
+
+    data = ARMORS[armor_key]
+    deduct = {k: -v for k, v in data["cost"].items()}
+    if not modify_resources(user_id, deduct, reason=f"Покупка: {data['name']}"):
+        await callback.answer(f"❌ Недостаточно ресурсов! Нужно: {format_cost(data['cost'])}.", show_alert=True)
+        return
+
+    owned.append(armor_key)
+    eq = player["equipped_armor"] or ""
+    if eq not in ARMORS or data["defense"] > ARMORS[eq]["defense"]:
+        eq = armor_key
+
+    with sqlite3.connect(DB_PATH) as conn:
+        conn.execute(
+            "UPDATE alliance_players SET owned_armors = ?, equipped_armor = ? WHERE user_id = ?",
+            (",".join(owned), eq, user_id),
+        )
+        conn.commit()
+
+    await callback.answer(f"✅ Куплена {data['name']}! (+{data['defense']} к защите)", show_alert=True)
+    text, kb = build_shop_view(user_id)
+    try:
+        await callback.message.edit_text(text, parse_mode="HTML", reply_markup=kb)
+    except Exception:
+        pass
+
+
+@router.callback_query(F.data.startswith("al:armor_eq:"))
+async def cb_armor_equip(callback: CallbackQuery):
+    user_id = callback.from_user.id
+    if not await is_subscribed(user_id):
+        await callback.answer(f"Сначала подпишитесь на {REQUIRED_CHANNEL}!", show_alert=True)
+        return
+    armor_key = callback.data.split(":")[2]
+    player = get_alliance_player(user_id)
+    owned = get_owned_armors(player)
+    if armor_key not in owned:
+        await callback.answer("Сначала купите эту броню!", show_alert=True)
+        return
+    if player["equipped_armor"] == armor_key:
+        await callback.answer("Эта броня уже надета.", show_alert=False)
+        return
+
+    with sqlite3.connect(DB_PATH) as conn:
+        conn.execute("UPDATE alliance_players SET equipped_armor = ? WHERE user_id = ?", (armor_key, user_id))
+        conn.commit()
+
+    await callback.answer(f"👕 Надета: {ARMORS[armor_key]['name']}!", show_alert=True)
+    text, kb = build_shop_view(user_id)
+    try:
+        await callback.message.edit_text(text, parse_mode="HTML", reply_markup=kb)
+    except Exception:
+        pass
+
+
+@router.callback_query(F.data.startswith("al:weapon_buy:"))
+async def cb_weapon_buy(callback: CallbackQuery):
+    user_id = callback.from_user.id
+    if not await is_subscribed(user_id):
+        await callback.answer(f"Сначала подпишитесь на {REQUIRED_CHANNEL}!", show_alert=True)
+        return
+    weapon_key = callback.data.split(":")[2]
+    if weapon_key not in WEAPONS:
+        await callback.answer("Неизвестное оружие.", show_alert=True)
+        return
+
+    player = get_alliance_player(user_id)
+    owned = get_owned_weapons(player)
+    if weapon_key in owned:
+        await callback.answer("Это оружие уже куплено!", show_alert=True)
+        return
+
+    data = WEAPONS[weapon_key]
+    deduct = {k: -v for k, v in data["cost"].items()}
+    if not modify_resources(user_id, deduct, reason=f"Покупка: {data['name']}"):
+        await callback.answer(f"❌ Недостаточно ресурсов! Нужно: {format_cost(data['cost'])}.", show_alert=True)
+        return
+
+    owned.append(weapon_key)
+    eq = player["equipped_weapon"] or ""
+    if eq not in WEAPONS or data["damage"] > WEAPONS[eq]["damage"]:
+        eq = weapon_key
+
+    with sqlite3.connect(DB_PATH) as conn:
+        conn.execute(
+            "UPDATE alliance_players SET owned_weapons = ?, equipped_weapon = ? WHERE user_id = ?",
+            (",".join(owned), eq, user_id),
+        )
+        conn.commit()
+
+    await callback.answer(f"✅ Куплен {data['name']}! (+{data['damage']} к урону)", show_alert=True)
+    text, kb = build_shop_view(user_id)
+    try:
+        await callback.message.edit_text(text, parse_mode="HTML", reply_markup=kb)
+    except Exception:
+        pass
+
+
+@router.callback_query(F.data.startswith("al:weapon_eq:"))
+async def cb_weapon_equip(callback: CallbackQuery):
+    user_id = callback.from_user.id
+    if not await is_subscribed(user_id):
+        await callback.answer(f"Сначала подпишитесь на {REQUIRED_CHANNEL}!", show_alert=True)
+        return
+    weapon_key = callback.data.split(":")[2]
+    player = get_alliance_player(user_id)
+    owned = get_owned_weapons(player)
+    if weapon_key not in owned:
+        await callback.answer("Сначала купите это оружие!", show_alert=True)
+        return
+    if player["equipped_weapon"] == weapon_key:
+        await callback.answer("Это оружие уже экипировано.", show_alert=False)
+        return
+
+    with sqlite3.connect(DB_PATH) as conn:
+        conn.execute("UPDATE alliance_players SET equipped_weapon = ? WHERE user_id = ?", (weapon_key, user_id))
+        conn.commit()
+
+    await callback.answer(f"🗡 Экипирован: {WEAPONS[weapon_key]['name']}!", show_alert=True)
+    text, kb = build_shop_view(user_id)
+    try:
+        await callback.message.edit_text(text, parse_mode="HTML", reply_markup=kb)
+    except Exception:
+        pass
+
+
+# --- УПРАВЛЕНИЕ МОНЕТАМИ (ВЛАДЕЛЕЦ) ---
+@router.message(F.chat.type == "private", F.text == "💰 Управление монетами")
+async def owner_coins_menu(message: Message):
+    if message.from_user.id != OWNER_ID:
+        return
+    await message.answer(
+        "<b>💰 Управление монетами (Альянс)</b>\nВыберите действие:",
+        parse_mode="HTML",
+        reply_markup=get_owner_coins_keyboard(),
+    )
+
+
+@router.callback_query(F.data == "owner_coins:give")
+async def cb_owner_give_coins(callback: CallbackQuery, state: FSMContext):
+    if callback.from_user.id != OWNER_ID:
+        await callback.answer("Недостаточно прав.", show_alert=True)
+        return
+    await state.set_state(AdminStates.waiting_give_coin_user_id)
+    await callback.message.answer("Введите Telegram ID пользователя, которому хотите выдать монеты:")
+    await callback.answer()
+
+
+@router.callback_query(F.data == "owner_coins:take")
+async def cb_owner_take_coins(callback: CallbackQuery, state: FSMContext):
+    if callback.from_user.id != OWNER_ID:
+        await callback.answer("Недостаточно прав.", show_alert=True)
+        return
+    await state.set_state(AdminStates.waiting_take_coin_user_id)
+    await callback.message.answer("Введите Telegram ID пользователя, у которого хотите забрать монеты:")
+    await callback.answer()
+
+
+@router.message(AdminStates.waiting_give_coin_user_id)
+async def ask_give_coin_amount(message: Message, state: FSMContext):
+    if not message.text or not message.text.isdigit():
+        await message.answer("❌ ID должен быть числом. Попробуйте ещё раз:")
+        return
+    target_id = int(message.text)
+    if not get_user(target_id):
+        await message.answer("❌ Этот пользователь ещё не появлялся в базе бота.")
+        await state.clear()
+        return
+    await state.update_data(target_id=target_id)
+    await state.set_state(AdminStates.waiting_give_coin_amount)
+    await message.answer("Введите количество монет для начисления:")
+
+
+@router.message(AdminStates.waiting_give_coin_amount)
+async def process_give_coin_amount(message: Message, state: FSMContext):
+    try:
+        amount = int(message.text)
+        if amount <= 0:
+            raise ValueError
+    except (TypeError, ValueError):
+        await message.answer("❌ Введите целое положительное число:")
+        return
+    data = await state.get_data()
+    target_id = data["target_id"]
+    _, delta, new_bal = add_coins(target_id, amount, reason="Выдано владельцем")
+    await state.clear()
+    await message.answer(
+        f"✅ Начислено <b>+{delta}</b> монет пользователю <code>{target_id}</code>.\n"
+        f"Текущий баланс: <b>{new_bal}</b>",
+        parse_mode="HTML",
+    )
+
+
+@router.message(AdminStates.waiting_take_coin_user_id)
+async def ask_take_coin_amount(message: Message, state: FSMContext):
+    if not message.text or not message.text.isdigit():
+        await message.answer("❌ ID должен быть числом. Попробуйте ещё раз:")
+        return
+    target_id = int(message.text)
+    if not get_user(target_id):
+        await message.answer("❌ Этот пользователь ещё не появлялся в базе бота.")
+        await state.clear()
+        return
+    player = get_alliance_player(target_id)
+    await state.update_data(target_id=target_id)
+    await state.set_state(AdminStates.waiting_take_coin_amount)
+    await message.answer(
+        f"У пользователя сейчас <b>{player['coins']}</b> монет.\nВведите количество монет для списания:",
+        parse_mode="HTML",
+    )
+
+
+@router.message(AdminStates.waiting_take_coin_amount)
+async def process_take_coin_amount(message: Message, state: FSMContext):
+    try:
+        amount = int(message.text)
+        if amount <= 0:
+            raise ValueError
+    except (TypeError, ValueError):
+        await message.answer("❌ Введите целое положительное число:")
+        return
+    data = await state.get_data()
+    target_id = data["target_id"]
+    _, delta, new_bal = add_coins(target_id, -amount, reason="Забрано владельцем")
+    await state.clear()
+    await message.answer(
+        f"✅ Списано <b>{delta}</b> монет у пользователя <code>{target_id}</code>.\n"
+        f"Текущий баланс: <b>{new_bal}</b>",
+        parse_mode="HTML",
+    )
+
+
+# ================= ПОКУПКА БИЛЕТОВ, ЧАТЫ, ПРОФИЛЬ, ИСТОРИИ =================
 @router.message(F.chat.type == "private", F.text == "🛒 Купить билеты")
 async def buy_tickets(message: Message):
     if not await ensure_subscribed_message(message):
         return
     await message.answer(
-        "Билеты начисляются за следующие действия:\n"
-        "1. за 100 сообщений в чате, в котором есть бот вы получите 1 билет\n"
-        "2. за победу в мини-играх в чате (КНБ или Крестики-нолики) вы получите 1 билет\n"
-        "3. каждые 24 часа вы получаете билет автоматически\n\n"
+        "Билеты — наградная и донатная валюта. Они начисляются за следующие действия:\n"
+        "1. за победу в мини-играх в чате (КНБ или Крестики-нолики на билеты) вы получите 1 билет\n"
+        "2. каждые 24 часа вы получаете 1 билет автоматически\n\n"
         "Один билет стоит 5 рублей\n"
         "10 билетов = 45 рублей\n"
         "25 билетов = 100 рублей\n\n"
         "для покупки писать лично @yuiimp3"
     )
+
 
 @router.message(F.chat.type == "private", F.text == "💬 Список чатов")
 async def show_chats_list(message: Message):
@@ -855,6 +2630,7 @@ async def show_chats_list(message: Message):
         return
     text = await build_chats_list_text()
     await message.answer(text, parse_mode="HTML", disable_web_page_preview=True)
+
 
 @router.callback_query(F.data == "show_chats")
 async def cb_show_chats(callback: CallbackQuery):
@@ -864,6 +2640,7 @@ async def cb_show_chats(callback: CallbackQuery):
     text = await build_chats_list_text()
     await callback.message.answer(text, parse_mode="HTML", disable_web_page_preview=True)
     await callback.answer()
+
 
 @router.message(F.chat.type == "private", F.text == "👤 Мой профиль")
 async def show_my_profile(message: Message):
@@ -876,6 +2653,7 @@ async def show_my_profile(message: Message):
         mark_started=True,
     )
     user = get_user(message.from_user.id)
+    player = get_alliance_player(message.from_user.id)
     role = get_role(message.from_user.id)
     total_msgs, day_msgs = get_message_stats(message.from_user.id)
     safe_channel = html.escape(user["channel_link"] or "Не указана")
@@ -885,7 +2663,8 @@ async def show_my_profile(message: Message):
             "<b>👑 Профиль владельца</b>\n\n"
             f"• Юзернейм: {html.escape(user['username'])}\n"
             f"• ID: <code>{user['user_id']}</code>\n"
-            f"• Билетов: <b>{user['tickets']}</b>\n"
+            f"• 🎟 Билетов: <b>{user['tickets']}</b>\n"
+            f"• 🪙 Монет: <b>{player['coins']}</b>\n"
             f"• Сообщений за сутки: <b>{day_msgs}</b>\n"
             f"• Сообщений за всё время: <b>{total_msgs}</b>"
         )
@@ -895,7 +2674,8 @@ async def show_my_profile(message: Message):
             f"• Юзернейм: {html.escape(user['username'])}\n"
             f"• ID: <code>{user['user_id']}</code>\n"
             f"• Канал: {safe_channel}\n"
-            f"• Билетов: <b>{user['tickets']}</b>\n"
+            f"• 🎟 Билетов: <b>{user['tickets']}</b>\n"
+            f"• 🪙 Монет: <b>{player['coins']}</b>\n"
             f"• Сообщений за сутки: <b>{day_msgs}</b>\n"
             f"• Сообщений за всё время: <b>{total_msgs}</b>"
         )
@@ -904,11 +2684,13 @@ async def show_my_profile(message: Message):
             "<b>👤 Ваш профиль</b>\n\n"
             f"• Юзернейм: {html.escape(user['username'])}\n"
             f"• ID: <code>{user['user_id']}</code>\n"
-            f"• Билетов: <b>{user['tickets']}</b>\n"
+            f"• 🎟 Билетов: <b>{user['tickets']}</b>\n"
+            f"• 🪙 Монет: <b>{player['coins']}</b>\n"
             f"• Сообщений за сутки: <b>{day_msgs}</b>\n"
             f"• Сообщений за всё время: <b>{total_msgs}</b>"
         )
     await message.answer(text, parse_mode="HTML")
+
 
 @router.message(F.chat.type == "private", F.text == "📜 История выигрышей")
 async def show_win_history(message: Message):
@@ -941,6 +2723,7 @@ async def show_win_history(message: Message):
 
     await message.answer("\n".join(lines), parse_mode="HTML")
 
+
 def format_ticket_history_text(rows, is_global: bool) -> str:
     if not rows:
         return "История начисления и списания билетов пока пуста."
@@ -967,6 +2750,7 @@ def format_ticket_history_text(rows, is_global: bool) -> str:
             )
     return "\n".join(lines)
 
+
 @router.message(F.chat.type == "private", F.text == "📊 История билетов")
 async def show_ticket_history(message: Message):
     if not await ensure_subscribed_message(message):
@@ -982,6 +2766,7 @@ async def show_ticket_history(message: Message):
         rows = get_ticket_history(user_id=user_id, limit=20)
         text = format_ticket_history_text(rows, is_global=False)
         await message.answer(text, parse_mode="HTML")
+
 
 @router.callback_query(F.data.startswith("th:"))
 async def cb_ticket_history_toggle(callback: CallbackQuery):
@@ -1005,6 +2790,7 @@ async def cb_ticket_history_toggle(callback: CallbackQuery):
         pass
     await callback.answer()
 
+
 # ================= ФУНКЦИОНАЛ АДМИНА (ССЫЛКА НА КАНАЛ) =================
 @router.message(F.chat.type == "private", F.text == "🔗 Изменить канал")
 async def ask_channel_link(message: Message, state: FSMContext):
@@ -1018,12 +2804,14 @@ async def ask_channel_link(message: Message, state: FSMContext):
         parse_mode="Markdown",
     )
 
+
 @router.message(AdminStates.waiting_channel_link)
 async def save_channel_link(message: Message, state: FSMContext):
     link = message.text.strip()
     update_channel_link(message.from_user.id, link)
     await state.clear()
     await message.answer(f"✅ Ссылка на канал обновлена: {link}")
+
 
 # ================= ФУНКЦИОНАЛ ВЛАДЕЛЬЦА =================
 @router.message(F.chat.type == "private", F.text == "ℹ️ Информация по боту")
@@ -1047,7 +2835,10 @@ async def show_bot_info(message: Message):
         f"• 🪙 Монетка: <b>{s['coin_spent']}</b> билет(ов)\n"
         f"• ✂️ КНБ: <b>{s['rps_spent']}</b> билет(ов) (списано у проигравших)\n"
         f"• ❌⭕ Крестики-нолики: <b>{s['ttt_spent']}</b> билет(ов) (списано у проигравших)\n"
-        f"• Итого потрачено: <b>{s['total_spent']}</b> билет(ов)\n\n"
+        f"• Итого билетов потрачено: <b>{s['total_spent']}</b> билет(ов)\n\n"
+        "<b>🪙 Оборот монет в мини-играх (списано у проигравших):</b>\n"
+        f"• ✂️ КНБ: <b>{s['rps_coins_spent']}</b> монет\n"
+        f"• ❌⭕ Крестики-нолики: <b>{s['ttt_coins_spent']}</b> монет\n\n"
         "<b>📈 Общая статистика:</b>\n"
         f"• Пользователей в базе: <b>{s['total_users']}</b> (нажали /start: <b>{s['started_users']}</b>)\n"
         f"• Администраторов: <b>{s['admins_count']}</b>\n"
@@ -1055,12 +2846,14 @@ async def show_bot_info(message: Message):
     )
     await message.answer(text, parse_mode="HTML")
 
+
 @router.message(F.chat.type == "private", F.text == "➕ Добавить админа")
 async def ask_add_admin(message: Message, state: FSMContext):
     if message.from_user.id != OWNER_ID:
         return
     await state.set_state(AdminStates.waiting_add_admin_id)
     await message.answer("Введите Telegram ID пользователя, которого хотите сделать администратором:")
+
 
 @router.message(AdminStates.waiting_add_admin_id)
 async def process_add_admin(message: Message, state: FSMContext):
@@ -1084,12 +2877,14 @@ async def process_add_admin(message: Message, state: FSMContext):
     except Exception:
         pass
 
+
 @router.message(F.chat.type == "private", F.text == "➖ Удалить админа")
 async def ask_remove_admin(message: Message, state: FSMContext):
     if message.from_user.id != OWNER_ID:
         return
     await state.set_state(AdminStates.waiting_remove_admin_id)
     await message.answer("Введите Telegram ID администратора, которого хотите удалить:")
+
 
 @router.message(AdminStates.waiting_remove_admin_id)
 async def process_remove_admin(message: Message, state: FSMContext):
@@ -1100,6 +2895,7 @@ async def process_remove_admin(message: Message, state: FSMContext):
     set_role(target_id, "user")
     await state.clear()
     await message.answer(f"✅ Пользователь <code>{target_id}</code> удалён из администраторов.", parse_mode="HTML")
+
 
 @router.message(F.chat.type == "private", F.text == "👑 Профили админов")
 async def list_admin_profiles(message: Message):
@@ -1121,12 +2917,14 @@ async def list_admin_profiles(message: Message):
         )
     await message.answer("\n".join(lines), parse_mode="HTML")
 
+
 @router.message(F.chat.type == "private", F.text == "📢 Рассылка админам")
 async def ask_broadcast_admins(message: Message, state: FSMContext):
     if message.from_user.id != OWNER_ID:
         return
     await state.set_state(AdminStates.waiting_broadcast_admins_text)
     await message.answer("Отправьте сообщение, которое нужно разослать всем администраторам:")
+
 
 @router.message(AdminStates.waiting_broadcast_admins_text)
 async def process_broadcast_admins(message: Message, state: FSMContext):
@@ -1149,12 +2947,14 @@ async def process_broadcast_admins(message: Message, state: FSMContext):
             pass
     await message.answer(f"✅ Рассылка админам завершена. Доставлено: {sent} из {len(admins)}.")
 
+
 @router.message(F.chat.type == "private", F.text == "📣 Рассылка всем")
 async def ask_broadcast_all(message: Message, state: FSMContext):
     if message.from_user.id != OWNER_ID:
         return
     await state.set_state(AdminStates.waiting_broadcast_all_text)
     await message.answer("Отправьте сообщение, которое нужно разослать ВСЕМ пользователям бота:")
+
 
 @router.message(AdminStates.waiting_broadcast_all_text)
 async def process_broadcast_all(message: Message, state: FSMContext):
@@ -1177,6 +2977,7 @@ async def process_broadcast_all(message: Message, state: FSMContext):
             pass
     await message.answer(f"✅ Рассылка всем завершена. Доставлено: {sent} из {len(users)}.")
 
+
 @router.message(F.chat.type == "private", F.text == "💬 Написать в чаты")
 async def ask_broadcast_chats(message: Message, state: FSMContext):
     if message.from_user.id != OWNER_ID:
@@ -1187,6 +2988,7 @@ async def ask_broadcast_chats(message: Message, state: FSMContext):
         return
     await state.set_state(AdminStates.waiting_broadcast_chats_text)
     await message.answer(f"Отправьте сообщение (текст, фото и т.д.), которое бот перешлёт во все чаты ({len(groups)} шт.):")
+
 
 @router.message(AdminStates.waiting_broadcast_chats_text)
 async def process_broadcast_chats(message: Message, state: FSMContext):
@@ -1205,6 +3007,7 @@ async def process_broadcast_chats(message: Message, state: FSMContext):
             pass
     await message.answer(f"✅ Сообщение отправлено в чаты: {sent} из {len(groups)}.")
 
+
 # ================= УПРАВЛЕНИЕ БИЛЕТАМИ (ВЛАДЕЛЕЦ) =================
 @router.message(F.chat.type == "private", F.text == "🎟 Билеты")
 async def owner_tickets_menu(message: Message):
@@ -1216,6 +3019,7 @@ async def owner_tickets_menu(message: Message):
         reply_markup=get_owner_tickets_keyboard(),
     )
 
+
 @router.callback_query(F.data == "owner_tickets:give")
 async def cb_owner_give_tickets(callback: CallbackQuery, state: FSMContext):
     if callback.from_user.id != OWNER_ID:
@@ -1225,6 +3029,7 @@ async def cb_owner_give_tickets(callback: CallbackQuery, state: FSMContext):
     await callback.message.answer("Введите Telegram ID пользователя, которому хотите дать билеты:")
     await callback.answer()
 
+
 @router.callback_query(F.data == "owner_tickets:take")
 async def cb_owner_take_tickets(callback: CallbackQuery, state: FSMContext):
     if callback.from_user.id != OWNER_ID:
@@ -1233,6 +3038,7 @@ async def cb_owner_take_tickets(callback: CallbackQuery, state: FSMContext):
     await state.set_state(AdminStates.waiting_take_ticket_user_id)
     await callback.message.answer("Введите Telegram ID пользователя, у которого хотите забрать билеты:")
     await callback.answer()
+
 
 @router.callback_query(F.data == "owner_tickets:give_all")
 async def cb_owner_give_all_tickets(callback: CallbackQuery, state: FSMContext):
@@ -1248,6 +3054,7 @@ async def cb_owner_give_all_tickets(callback: CallbackQuery, state: FSMContext):
         f"Введите количество билетов, которое хотите выдать ВСЕМ пользователям, нажавшим /start ({len(users)} чел.):"
     )
     await callback.answer()
+
 
 @router.message(AdminStates.waiting_give_all_tickets_amount)
 async def process_give_all_tickets_amount(message: Message, state: FSMContext):
@@ -1290,6 +3097,7 @@ async def process_give_all_tickets_amount(message: Message, state: FSMContext):
         parse_mode="HTML",
     )
 
+
 @router.message(AdminStates.waiting_ticket_user_id)
 async def ask_ticket_amount(message: Message, state: FSMContext):
     if not message.text or not message.text.isdigit():
@@ -1303,6 +3111,7 @@ async def ask_ticket_amount(message: Message, state: FSMContext):
     await state.update_data(target_id=target_id)
     await state.set_state(AdminStates.waiting_ticket_amount)
     await message.answer("Введите количество билетов для начисления (целое положительное число):")
+
 
 @router.message(AdminStates.waiting_ticket_amount)
 async def process_ticket_amount(message: Message, state: FSMContext):
@@ -1336,6 +3145,7 @@ async def process_ticket_amount(message: Message, state: FSMContext):
         except Exception:
             pass
 
+
 @router.message(AdminStates.waiting_take_ticket_user_id)
 async def ask_take_ticket_amount(message: Message, state: FSMContext):
     if not message.text or not message.text.isdigit():
@@ -1354,6 +3164,7 @@ async def ask_take_ticket_amount(message: Message, state: FSMContext):
         f"Введите количество билетов, которое хотите забрать (целое положительное число):",
         parse_mode="HTML",
     )
+
 
 @router.message(AdminStates.waiting_take_ticket_amount)
 async def process_take_ticket_amount(message: Message, state: FSMContext):
@@ -1394,16 +3205,21 @@ async def process_take_ticket_amount(message: Message, state: FSMContext):
         except Exception:
             pass
 
+
 # ================= РАЗДЕЛ «МИНИ-ИГРЫ» И ТАБЛИЦЫ ЛИДЕРОВ =================
 @router.message(F.chat.type == "private", F.text == "🎮 Мини-игры")
 async def show_minigames_menu(message: Message):
     if not await ensure_subscribed_message(message):
         return
     await message.answer(
-        "<b>🎮 Мини-игры</b>\nВыберите игру или таблицу лидеров ниже:",
+        "<b>🎮 Мини-игры</b>\n"
+        "• <b>Монетка</b> — только за билеты (шанс выиграть звёзды)\n"
+        "• <b>КНБ</b> и <b>Крестики-нолики</b> — за билеты или монеты (в чатах)\n\n"
+        "Выберите игру или таблицу лидеров ниже:",
         parse_mode="HTML",
         reply_markup=get_minigames_keyboard(),
     )
+
 
 @router.callback_query(F.data == "menu:minigames")
 async def cb_minigames_menu(callback: CallbackQuery):
@@ -1411,11 +3227,15 @@ async def cb_minigames_menu(callback: CallbackQuery):
         await callback.answer(f"Сначала подпишитесь на {REQUIRED_CHANNEL}!", show_alert=True)
         return
     await callback.message.edit_text(
-        "<b>🎮 Мини-игры</b>\nВыберите игру или таблицу лидеров ниже:",
+        "<b>🎮 Мини-игры</b>\n"
+        "• <b>Монетка</b> — только за билеты (шанс выиграть звёзды)\n"
+        "• <b>КНБ</b> и <b>Крестики-нолики</b> — за билеты или монеты (в чатах)\n\n"
+        "Выберите игру или таблицу лидеров ниже:",
         parse_mode="HTML",
         reply_markup=get_minigames_keyboard(),
     )
     await callback.answer()
+
 
 @router.callback_query(F.data == "lb:menu")
 async def cb_leaderboard_menu(callback: CallbackQuery):
@@ -1428,6 +3248,7 @@ async def cb_leaderboard_menu(callback: CallbackQuery):
         reply_markup=get_leaderboard_menu_keyboard(),
     )
     await callback.answer()
+
 
 @router.callback_query(F.data.startswith("lb:"))
 async def cb_show_leaderboard(callback: CallbackQuery):
@@ -1449,6 +3270,7 @@ async def cb_show_leaderboard(callback: CallbackQuery):
         pass
     await callback.answer()
 
+
 @router.callback_query(F.data.startswith("lb_new:"))
 async def cb_show_leaderboard_new(callback: CallbackQuery):
     if not await is_subscribed(callback.from_user.id):
@@ -1466,6 +3288,7 @@ async def cb_show_leaderboard_new(callback: CallbackQuery):
     )
     await callback.answer()
 
+
 @router.callback_query(F.data == "menu:rps")
 async def cb_rps_info(callback: CallbackQuery):
     if not await is_subscribed(callback.from_user.id):
@@ -1476,16 +3299,17 @@ async def cb_rps_info(callback: CallbackQuery):
         "Игра проводится в групповых чатах, где добавлен бот.\n\n"
         "<b>Как сыграть:</b>\n"
         "• Перейдите в любой чат из списка ниже.\n"
-        "• Ответьте на сообщение другого игрока командой <code>/rps</code> или <code>/knb</code>.\n"
+        "• На <b>1 билет</b>: ответьте на сообщение игрока командой <code>/rps</code> или <code>/knb</code>.\n"
+        "• На <b>монеты</b>: ответьте командой <code>/rps монеты 10</code> (или <code>/knb монеты 10</code>).\n"
         "• Оба игрока выбирают Камень, Ножницы или Бумагу кнопками.\n\n"
         "<b>Условия:</b>\n"
         "• Оба игрока должны нажать /start в боте.\n"
-        "• У каждого игрока должен быть минимум <b>1 билет</b>.\n"
-        "• Победитель получает <b>+1 билет</b>, проигравший теряет <b>-1 билет</b>.\n"
-        "• При ничьей билеты остаются у игроков."
+        "• У каждого игрока должно хватать билетов (минимум 1) или монет (на выбранную ставку).\n"
+        "• Победитель получает ставку от проигравшего. При ничьей баланс не меняется."
     )
     await callback.message.edit_text(text, parse_mode="HTML", reply_markup=get_chat_game_info_keyboard("rps"))
     await callback.answer()
+
 
 @router.callback_query(F.data == "menu:ttt")
 async def cb_ttt_info(callback: CallbackQuery):
@@ -1497,18 +3321,19 @@ async def cb_ttt_info(callback: CallbackQuery):
         "Игра проводится в групповых чатах, где добавлен бот.\n\n"
         "<b>Как сыграть:</b>\n"
         "• Перейдите в любой чат из списка ниже.\n"
-        "• Ответьте на сообщение другого игрока командой <code>/ttt</code> или <code>/xo</code>.\n"
+        "• На <b>1 билет</b>: ответьте на сообщение игрока командой <code>/ttt</code> или <code>/xo</code>.\n"
+        "• На <b>монеты</b>: ответьте командой <code>/ttt монеты 10</code> (или <code>/xo монеты 10</code>).\n"
         "• Игроки ходят по очереди на поле 3×3: первый ходит ❌, второй — ⭕.\n\n"
         "<b>Условия:</b>\n"
         "• Оба игрока должны нажать /start в боте.\n"
-        "• У каждого игрока должен быть минимум <b>1 билет</b>.\n"
-        "• Победитель получает <b>+1 билет</b>, проигравший теряет <b>-1 билет</b>.\n"
-        "• При ничьей билеты остаются у игроков."
+        "• У каждого игрока должно хватать билетов (минимум 1) или монет (на выбранную ставку).\n"
+        "• Победитель получает ставку от проигравшего. При ничьей баланс не меняется."
     )
     await callback.message.edit_text(text, parse_mode="HTML", reply_markup=get_chat_game_info_keyboard("ttt"))
     await callback.answer()
 
-# ================= МИНИ-ИГРА «МОНЕТКА» =================
+
+# ================= МИНИ-ИГРА «МОНЕТКА» (ТОЛЬКО БИЛЕТЫ) =================
 @router.callback_query(F.data == "menu:coin")
 async def cb_start_coin_game(callback: CallbackQuery):
     user_id = callback.from_user.id
@@ -1524,7 +3349,7 @@ async def cb_start_coin_game(callback: CallbackQuery):
 
     await callback.message.edit_text(
         f"🪙 <b>Мини-игра «Монетка»</b>\n"
-        f"Стоимость игры: <b>1 билет</b> (у вас: {user['tickets']}).\n\n"
+        f"Стоимость игры: <b>1 билет</b> (только за билеты; у вас: {user['tickets']}).\n\n"
         f"<b>Возможные призы:</b>\n"
         f"• 15 звёзд — 11%\n"
         f"• 25 звёзд — 7%\n"
@@ -1536,15 +3361,8 @@ async def cb_start_coin_game(callback: CallbackQuery):
     )
     await callback.answer()
 
+
 def roll_coin_prize() -> str | None:
-    """
-    Розыгрыш приза по шансам:
-    - 100 звёзд: 0.5%  (0.000 .. 0.005)
-    - 50 звёзд:  2.0%  (0.005 .. 0.025)
-    - 25 звёзд:  7.0%  (0.025 .. 0.095)
-    - 15 звёзд: 11.0%  (0.095 .. 0.205)
-    - Проигрыш: 79.5%  (0.205 .. 1.000)
-    """
     r = random.random()
     if r < 0.005:
         return "100 звёзд ⭐"
@@ -1555,6 +3373,7 @@ def roll_coin_prize() -> str | None:
     elif r < 0.205:
         return "15 звёзд ⭐"
     return None
+
 
 @router.callback_query(F.data.startswith("coin:"))
 async def play_coin_game(callback: CallbackQuery):
@@ -1570,7 +3389,6 @@ async def play_coin_game(callback: CallbackQuery):
         await callback.answer("Недостаточно билетов!", show_alert=True)
         return
 
-    # Списываем 1 билет
     _, _, new_balance = add_tickets(user_id, -1, reason="Ставка в «Монетке»")
 
     choice = callback.data.split(":")[1]
@@ -1628,6 +3446,7 @@ async def play_coin_game(callback: CallbackQuery):
         )
     await callback.answer()
 
+
 # ================= КОМАНДА «АЛЬЯНС» (СПИСОК ВСЕХ КОМАНД) =================
 @router.message(F.text.func(lambda t: isinstance(t, str) and t.strip().lower() == "альянс"))
 async def cmd_alliance(message: Message):
@@ -1644,11 +3463,14 @@ async def cmd_alliance(message: Message):
         "• <code>/start</code> — открыть главное меню (в ЛС бота)\n"
         "• <code>альянс</code> — показать список всех команд\n"
         "• <code>/top</code> или <code>/stats</code> — топ общительности участников чата\n"
-        "• <code>/rps</code> или <code>/knb</code> — вызов в «Камень, ножницы, бумагу» (ответом на сообщение игрока в чате)\n"
-        "• <code>/ttt</code> или <code>/xo</code> — вызов в «Крестики-нолики» (ответом на сообщение игрока в чате)\n\n"
+        "• <code>/rps</code> или <code>/knb</code> — вызов в «КНБ» на 1 билет (ответом на сообщение игрока)\n"
+        "• <code>/rps монеты 10</code> — вызов в «КНБ» на монеты (ответом на сообщение игрока)\n"
+        "• <code>/ttt</code> или <code>/xo</code> — вызов в «Крестики-нолики» на 1 билет (ответом на сообщение игрока)\n"
+        "• <code>/ttt монеты 10</code> — вызов в «Крестики-нолики» на монеты (ответом на сообщение игрока)\n\n"
         "<b>Разделы меню (в ЛС бота):</b>\n"
-        "• 👤 <b>Мой профиль</b> — ID, юзернейм, билеты и статистика сообщений\n"
-        "• 🎮 <b>Мини-игры</b> — «Монетка», «КНБ», «Крестики-нолики» и таблицы лидеров по каждой игре\n"
+        "• ⚔️ <b>Альянс</b> — главная игра (персонаж, королевство, поход за монетами, Лесопилка, Шахта, Кузница, магазин оружия и брони)\n"
+        "• 👤 <b>Мой профиль</b> — ID, юзернейм, билеты, монеты и статистика сообщений\n"
+        "• 🎮 <b>Мини-игры</b> — «Монетка» (за билеты), «КНБ», «Крестики-нолики» и таблицы лидеров\n"
         "• 🛒 <b>Купить билеты</b> — способы получения и цены билетов\n"
         "• 💬 <b>Список чатов</b> — все чаты, где добавлен бот\n"
         "• 📊 <b>История билетов</b> — начисления и списания билетов\n"
@@ -1660,13 +3482,15 @@ async def cmd_alliance(message: Message):
         text += (
             "\n\n<b>Для владельца:</b>\n"
             "• 🎟 <b>Билеты</b> — дать билеты, забрать билеты или выдать всем\n"
-            "• ℹ️ <b>Информация по боту</b> — выигранные звёзды в «Монетке», потраченные билеты по играм и общая статистика\n"
+            "• 💰 <b>Управление монетами</b> (в меню «Альянс») — дать или забрать монеты\n"
+            "• ℹ️ <b>Информация по боту</b> — выигранные звёзды, потраченные билеты и монеты по играм\n"
             "• 👑 <b>Профили админов</b> — список всех администраторов\n"
             "• ➕ / ➖ <b>Добавить / Удалить админа</b>\n"
             "• 📢 <b>Рассылка админам</b> / 📣 <b>Рассылка всем</b>\n"
             "• 💬 <b>Написать в чаты</b> — рассылка во все группы"
         )
     await message.answer(text, parse_mode="HTML")
+
 
 # ================= СТАТИСТИКА ОБЩИТЕЛЬНОСТИ В ЧАТЕ =================
 @router.message(F.chat.type.in_({"group", "supergroup"}), Command("top", "stats"))
@@ -1685,6 +3509,7 @@ async def cmd_chat_stats(message: Message):
         )
     await message.reply("\n".join(lines), parse_mode="HTML")
 
+
 # ================= ИГРА «КАМЕНЬ, НОЖНИЦЫ, БУМАГА» В ЧАТЕ =================
 @router.message(F.chat.type.in_({"group", "supergroup"}), Command("rps", "knb"))
 async def cmd_rps_challenge(message: Message):
@@ -1692,9 +3517,16 @@ async def cmd_rps_challenge(message: Message):
 
     if not message.reply_to_message or not message.reply_to_message.from_user:
         await message.reply(
-            "Чтобы бросить вызов, ответьте этой командой (`/rps` или `/knb`) на сообщение другого игрока.",
-            parse_mode="Markdown",
+            "Чтобы бросить вызов, ответьте на сообщение другого игрока:\n"
+            "• На 1 билет: <code>/rps</code> или <code>/knb</code>\n"
+            "• На монеты: <code>/rps монеты 10</code>",
+            parse_mode="HTML",
         )
+        return
+
+    currency, bet, err = parse_pvp_bet(message.text)
+    if err:
+        await message.reply(err, parse_mode="HTML")
         return
 
     challenger = message.from_user
@@ -1725,15 +3557,30 @@ async def cmd_rps_challenge(message: Message):
         )
         return
 
-    if u_challenger["tickets"] < 1:
-        await message.reply("❌ У вас недостаточно билетов для игры (нужен минимум 1 билет).")
-        return
-    if u_opponent["tickets"] < 1:
-        await message.reply(
-            f"❌ У игрока {format_display_name(u_opponent)} недостаточно билетов для игры (нужен минимум 1 билет).",
-            parse_mode="HTML",
-        )
-        return
+    if currency == "tickets":
+        if u_challenger["tickets"] < bet:
+            await message.reply("❌ У вас недостаточно билетов для игры (нужен минимум 1 билет).")
+            return
+        if u_opponent["tickets"] < bet:
+            await message.reply(
+                f"❌ У игрока {format_display_name(u_opponent)} недостаточно билетов для игры (нужен минимум 1 билет).",
+                parse_mode="HTML",
+            )
+            return
+        stake_label = "1 билет"
+    else:
+        p_ch = get_alliance_player(challenger.id)
+        p_op = get_alliance_player(opponent.id)
+        if p_ch["coins"] < bet:
+            await message.reply(f"❌ У вас недостаточно монет для ставки ({p_ch['coins']} из {bet}).")
+            return
+        if p_op["coins"] < bet:
+            await message.reply(
+                f"❌ У игрока {format_display_name(u_opponent)} недостаточно монет для ставки ({p_op['coins']} из {bet}).",
+                parse_mode="HTML",
+            )
+            return
+        stake_label = f"{bet} монет"
 
     game_id = uuid.uuid4().hex[:8]
     rps_games[game_id] = {
@@ -1742,17 +3589,20 @@ async def cmd_rps_challenge(message: Message):
         "p2_id": opponent.id,
         "p1_name": format_display_name(u_challenger),
         "p2_name": format_display_name(u_opponent),
+        "currency": currency,
+        "bet": bet,
         "choices": {},
     }
 
     await message.reply(
         f"⚔️ <b>Вызов в «Камень, ножницы, бумагу»!</b>\n"
-        f"Ставка: <b>1 билет</b> (победитель +1, проигравший -1)\n\n"
+        f"Ставка: <b>{stake_label}</b> (победитель +{stake_label}, проигравший -{stake_label})\n\n"
         f"• {rps_games[game_id]['p1_name']}: ⏳ выбирает...\n"
         f"• {rps_games[game_id]['p2_name']}: ⏳ выбирает...",
         parse_mode="HTML",
         reply_markup=get_rps_keyboard(game_id),
     )
+
 
 @router.callback_query(F.data.startswith("rps_cancel:"))
 async def cb_rps_cancel(callback: CallbackQuery):
@@ -1770,6 +3620,7 @@ async def cb_rps_cancel(callback: CallbackQuery):
     rps_games.pop(game_id, None)
     await callback.message.edit_text("❌ Дуэль в «Камень, ножницы, бумагу» отменена.")
     await callback.answer()
+
 
 @router.callback_query(F.data.startswith("rps:"))
 async def cb_rps_move(callback: CallbackQuery):
@@ -1791,13 +3642,16 @@ async def cb_rps_move(callback: CallbackQuery):
     game["choices"][user_id] = move
     await callback.answer("Ваш выбор принят!")
 
-    # Если второй игрок ещё не выбрал — обновляем статус
+    currency = game["currency"]
+    bet = game["bet"]
+    stake_label = "1 билет" if currency == "tickets" else f"{bet} монет"
+
     if len(game["choices"]) < 2:
         p1_status = "✅ выбрал" if game["p1_id"] in game["choices"] else "⏳ выбирает..."
         p2_status = "✅ выбрал" if game["p2_id"] in game["choices"] else "⏳ выбирает..."
         await callback.message.edit_text(
             f"⚔️ <b>Дуэль «Камень, ножницы, бумага»!</b>\n"
-            f"Ставка: <b>1 билет</b>\n\n"
+            f"Ставка: <b>{stake_label}</b>\n\n"
             f"• {game['p1_name']}: {p1_status}\n"
             f"• {game['p2_name']}: {p2_status}",
             parse_mode="HTML",
@@ -1805,14 +3659,7 @@ async def cb_rps_move(callback: CallbackQuery):
         )
         return
 
-    # Оба игрока сделали выбор — завершаем игру
     rps_games.pop(game_id, None)
-
-    u1 = get_user(game["p1_id"])
-    u2 = get_user(game["p2_id"])
-    if not u1 or not u2 or u1["tickets"] < 1 or u2["tickets"] < 1:
-        await callback.message.edit_text("❌ Игра отменена: у одного из игроков закончились билеты.")
-        return
 
     m1 = game["choices"][game["p1_id"]]
     m2 = game["choices"][game["p2_id"]]
@@ -1828,9 +3675,23 @@ async def cb_rps_move(callback: CallbackQuery):
         f"• {game['p2_name']}: {move_names[m2]}\n\n"
     )
 
+    if currency == "tickets":
+        u1 = get_user(game["p1_id"])
+        u2 = get_user(game["p2_id"])
+        if not u1 or not u2 or u1["tickets"] < bet or u2["tickets"] < bet:
+            await callback.message.edit_text("❌ Игра отменена: у одного из игроков закончились билеты.")
+            return
+    else:
+        p1 = get_alliance_player(game["p1_id"])
+        p2 = get_alliance_player(game["p2_id"])
+        if p1["coins"] < bet or p2["coins"] < bet:
+            await callback.message.edit_text("❌ Игра отменена: у одного из игроков недостаточно монет.")
+            return
+
     if m1 == m2:
+        word = "Билеты" if currency == "tickets" else "Монеты"
         await callback.message.edit_text(
-            header + "🤝 <b>Ничья!</b> Билеты остаются у игроков.",
+            header + f"🤝 <b>Ничья!</b> {word} остаются у игроков.",
             parse_mode="HTML",
         )
         return
@@ -1848,15 +3709,20 @@ async def cb_rps_move(callback: CallbackQuery):
         winner_id, loser_id = game["p2_id"], game["p1_id"]
         winner_name, loser_name = game["p2_name"], game["p1_name"]
 
-    _, _, w_balance = add_tickets(winner_id, 1, reason="Победа в КНБ")
-    _, _, l_balance = add_tickets(loser_id, -1, reason="Проигрыш в КНБ")
+    if currency == "tickets":
+        _, _, w_balance = add_tickets(winner_id, bet, reason="Победа в КНБ")
+        _, _, l_balance = add_tickets(loser_id, -bet, reason="Проигрыш в КНБ")
+    else:
+        _, _, w_balance = add_coins(winner_id, bet, reason="Победа в КНБ (монеты)")
+        _, _, l_balance = add_coins(loser_id, -bet, reason="Проигрыш в КНБ (монеты)")
 
     await callback.message.edit_text(
         header
-        + f"🏆 Победитель: <b>{winner_name}</b> (+1 билет, баланс: {w_balance})\n"
-        + f"😔 Проигравший: <b>{loser_name}</b> (-1 билет, баланс: {l_balance})",
+        + f"🏆 Победитель: <b>{winner_name}</b> (+{stake_label}, баланс: {w_balance})\n"
+        + f"😔 Проигравший: <b>{loser_name}</b> (-{stake_label}, баланс: {l_balance})",
         parse_mode="HTML",
     )
+
 
 # ================= ИГРА «КРЕСТИКИ-НОЛИКИ» В ЧАТЕ =================
 @router.message(F.chat.type.in_({"group", "supergroup"}), Command("ttt", "xo"))
@@ -1865,9 +3731,16 @@ async def cmd_ttt_challenge(message: Message):
 
     if not message.reply_to_message or not message.reply_to_message.from_user:
         await message.reply(
-            "Чтобы бросить вызов, ответьте этой командой (`/ttt` или `/xo`) на сообщение другого игрока.",
-            parse_mode="Markdown",
+            "Чтобы бросить вызов, ответьте на сообщение другого игрока:\n"
+            "• На 1 билет: <code>/ttt</code> или <code>/xo</code>\n"
+            "• На монеты: <code>/ttt монеты 10</code>",
+            parse_mode="HTML",
         )
+        return
+
+    currency, bet, err = parse_pvp_bet(message.text)
+    if err:
+        await message.reply(err, parse_mode="HTML")
         return
 
     challenger = message.from_user
@@ -1898,15 +3771,30 @@ async def cmd_ttt_challenge(message: Message):
         )
         return
 
-    if u_challenger["tickets"] < 1:
-        await message.reply("❌ У вас недостаточно билетов для игры (нужен минимум 1 билет).")
-        return
-    if u_opponent["tickets"] < 1:
-        await message.reply(
-            f"❌ У игрока {format_display_name(u_opponent)} недостаточно билетов для игры (нужен минимум 1 билет).",
-            parse_mode="HTML",
-        )
-        return
+    if currency == "tickets":
+        if u_challenger["tickets"] < bet:
+            await message.reply("❌ У вас недостаточно билетов для игры (нужен минимум 1 билет).")
+            return
+        if u_opponent["tickets"] < bet:
+            await message.reply(
+                f"❌ У игрока {format_display_name(u_opponent)} недостаточно билетов для игры (нужен минимум 1 билет).",
+                parse_mode="HTML",
+            )
+            return
+        stake_label = "1 билет"
+    else:
+        p_ch = get_alliance_player(challenger.id)
+        p_op = get_alliance_player(opponent.id)
+        if p_ch["coins"] < bet:
+            await message.reply(f"❌ У вас недостаточно монет для ставки ({p_ch['coins']} из {bet}).")
+            return
+        if p_op["coins"] < bet:
+            await message.reply(
+                f"❌ У игрока {format_display_name(u_opponent)} недостаточно монет для ставки ({p_op['coins']} из {bet}).",
+                parse_mode="HTML",
+            )
+            return
+        stake_label = f"{bet} монет"
 
     game_id = uuid.uuid4().hex[:8]
     board = [""] * 9
@@ -1916,19 +3804,22 @@ async def cmd_ttt_challenge(message: Message):
         "o_id": opponent.id,
         "x_name": format_display_name(u_challenger),
         "o_name": format_display_name(u_opponent),
+        "currency": currency,
+        "bet": bet,
         "turn": "X",
         "board": board,
     }
 
     await message.reply(
         f"❌⭕ <b>Вызов в «Крестики-нолики»!</b>\n"
-        f"Ставка: <b>1 билет</b> (победитель +1, проигравший -1)\n\n"
+        f"Ставка: <b>{stake_label}</b> (победитель +{stake_label}, проигравший -{stake_label})\n\n"
         f"• ❌ {ttt_games[game_id]['x_name']}\n"
         f"• ⭕ {ttt_games[game_id]['o_name']}\n\n"
         f"Ход: <b>❌ {ttt_games[game_id]['x_name']}</b>",
         parse_mode="HTML",
         reply_markup=get_ttt_keyboard(game_id, board),
     )
+
 
 @router.callback_query(F.data.startswith("ttt_cancel:"))
 async def cb_ttt_cancel(callback: CallbackQuery):
@@ -1946,6 +3837,7 @@ async def cb_ttt_cancel(callback: CallbackQuery):
     ttt_games.pop(game_id, None)
     await callback.message.edit_text("❌ Игра «Крестики-нолики» отменена.")
     await callback.answer()
+
 
 @router.callback_query(F.data.startswith("ttt:"))
 async def cb_ttt_move(callback: CallbackQuery):
@@ -1971,6 +3863,10 @@ async def cb_ttt_move(callback: CallbackQuery):
         await callback.answer("Эта клетка уже занята!", show_alert=True)
         return
 
+    currency = game["currency"]
+    bet = game["bet"]
+    stake_label = "1 билет" if currency == "tickets" else f"{bet} монет"
+
     game["board"][idx] = current_turn
     result = check_ttt_winner(game["board"])
 
@@ -1981,7 +3877,7 @@ async def cb_ttt_move(callback: CallbackQuery):
         next_sym = "⭕" if next_turn == "O" else "❌"
         await callback.message.edit_text(
             f"❌⭕ <b>Игра «Крестики-нолики»</b>\n"
-            f"Ставка: <b>1 билет</b>\n\n"
+            f"Ставка: <b>{stake_label}</b>\n\n"
             f"• ❌ {game['x_name']}\n"
             f"• ⭕ {game['o_name']}\n\n"
             f"Ход: <b>{next_sym} {next_name}</b>",
@@ -1991,7 +3887,6 @@ async def cb_ttt_move(callback: CallbackQuery):
         await callback.answer()
         return
 
-    # Игра завершена
     ttt_games.pop(game_id, None)
     symbols = {"": "⬜️", "X": "❌", "O": "⭕"}
     board_text = "\n".join(
@@ -2005,22 +3900,34 @@ async def cb_ttt_move(callback: CallbackQuery):
     )
 
     if result == "draw":
+        word = "Билеты" if currency == "tickets" else "Монеты"
         await callback.message.edit_text(
-            header + "🤝 <b>Ничья!</b> Билеты остаются у игроков.",
+            header + f"🤝 <b>Ничья!</b> {word} остаются у игроков.",
             parse_mode="HTML",
         )
         await callback.answer()
         return
 
-    u_x = get_user(game["x_id"])
-    u_o = get_user(game["o_id"])
-    if not u_x or not u_o or u_x["tickets"] < 1 or u_o["tickets"] < 1:
-        await callback.message.edit_text(
-            header + "❌ Игра отменена: у одного из игроков закончились билеты.",
-            parse_mode="HTML",
-        )
-        await callback.answer()
-        return
+    if currency == "tickets":
+        u_x = get_user(game["x_id"])
+        u_o = get_user(game["o_id"])
+        if not u_x or not u_o or u_x["tickets"] < bet or u_o["tickets"] < bet:
+            await callback.message.edit_text(
+                header + "❌ Игра отменена: у одного из игроков закончились билеты.",
+                parse_mode="HTML",
+            )
+            await callback.answer()
+            return
+    else:
+        p_x = get_alliance_player(game["x_id"])
+        p_o = get_alliance_player(game["o_id"])
+        if p_x["coins"] < bet or p_o["coins"] < bet:
+            await callback.message.edit_text(
+                header + "❌ Игра отменена: у одного из игроков недостаточно монет.",
+                parse_mode="HTML",
+            )
+            await callback.answer()
+            return
 
     if result == "X":
         winner_id, loser_id = game["x_id"], game["o_id"]
@@ -2029,18 +3936,23 @@ async def cb_ttt_move(callback: CallbackQuery):
         winner_id, loser_id = game["o_id"], game["x_id"]
         winner_name, loser_name = game["o_name"], game["x_name"]
 
-    _, _, w_balance = add_tickets(winner_id, 1, reason="Победа в Крестики-нолики")
-    _, _, l_balance = add_tickets(loser_id, -1, reason="Проигрыш в Крестики-нолики")
+    if currency == "tickets":
+        _, _, w_balance = add_tickets(winner_id, bet, reason="Победа в Крестики-нолики")
+        _, _, l_balance = add_tickets(loser_id, -bet, reason="Проигрыш в Крестики-нолики")
+    else:
+        _, _, w_balance = add_coins(winner_id, bet, reason="Победа в Крестики-нолики (монеты)")
+        _, _, l_balance = add_coins(loser_id, -bet, reason="Проигрыш в Крестики-нолики (монеты)")
 
     await callback.message.edit_text(
         header
-        + f"🏆 Победитель: <b>{winner_name}</b> (+1 билет, баланс: {w_balance})\n"
-        + f"😔 Проигравший: <b>{loser_name}</b> (-1 билет, баланс: {l_balance})",
+        + f"🏆 Победитель: <b>{winner_name}</b> (+{stake_label}, баланс: {w_balance})\n"
+        + f"😔 Проигравший: <b>{loser_name}</b> (-{stake_label}, баланс: {l_balance})",
         parse_mode="HTML",
     )
     await callback.answer()
 
-# ================= ПОДСЧЁТ СООБЩЕНИЙ В ЧАТЕ (ДЛЯ ВСЕХ, С АНТИФЛУДОМ) =================
+
+# ================= ПОДСЧЁТ СООБЩЕНИЙ В ЧАТЕ =================
 @router.message(F.chat.type.in_({"group", "supergroup"}) & F.text)
 async def track_group_message(message: Message):
     save_group(message.chat.id, message.chat.title, message.chat.username)
@@ -2048,42 +3960,25 @@ async def track_group_message(message: Message):
     if not message.from_user or message.from_user.is_bot:
         return
 
-    # Команды не засчитываем в общительность
     if message.text.strip().startswith("/"):
         return
 
     user_id = message.from_user.id
 
-    # Антифлуд: не раньше 0.5 сек после предыдущего сообщения от этого пользователя
     now = time.monotonic()
     last_time = last_message_time.get(user_id, 0.0)
     if now - last_time < ANTIFLOOD_SECONDS:
         return
 
     last_message_time[user_id] = now
-    # Засчитываем сообщения ВСЕМ участникам, даже тем, кто не нажал /start
     register_or_update_user(
         user_id,
         message.from_user.username,
         message.from_user.full_name,
         mark_started=False,
     )
-    total_msgs = record_message(user_id, message.chat.id)
+    record_message(user_id, message.chat.id)
 
-    # Начисление 1 билета за каждые 100 сообщений
-    if total_msgs > 0 and total_msgs % MESSAGES_PER_TICKET == 0:
-        _, _, new_balance = add_tickets(user_id, 1, reason=f"Бонус за {total_msgs} сообщений")
-        user = get_user(user_id)
-        if user and user["started"] == 1:
-            try:
-                await bot.send_message(
-                    user_id,
-                    f"🎟 <b>Поздравляем!</b> Вы написали <b>{total_msgs}</b> сообщений в чатах.\n"
-                    f"Вам начислен <b>+1 билет</b>! Текущий баланс: <b>{new_balance}</b>.",
-                    parse_mode="HTML",
-                )
-            except Exception:
-                pass
 
 # ================= ФОНОВАЯ ВЫДАЧА +1 БИЛЕТА КАЖДЫЕ 24 ЧАСА =================
 async def daily_tickets_loop():
@@ -2138,6 +4033,7 @@ async def daily_tickets_loop():
 
         await asyncio.sleep(60)
 
+
 # ================= ЗАПУСК =================
 async def main():
     init_db()
@@ -2145,6 +4041,7 @@ async def main():
     asyncio.create_task(daily_tickets_loop())
     print("Бот запущен...")
     await dp.start_polling(bot)
+
 
 if __name__ == "__main__":
     asyncio.run(main())
