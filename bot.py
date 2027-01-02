@@ -31,6 +31,12 @@ ANTIFLOOD_SECONDS = 0.5
 DAILY_BONUS_SECONDS = 86400  # 24 часа
 REQUIRED_CHANNEL = "@yuiimp3_stars"
 REQUIRED_CHANNEL_URL = "https://t.me/yuiimp3_stars"
+FREE_GAME_FOOTER = "\n\nЖми старт в боте @yuiimp3, чтобы играть на максимум"
+
+# Настройки реферальной системы
+REFERRAL_REWARD_TICKETS = 1   # билетов пригласившему за 1 друга
+REFERRAL_REWARD_COINS = 25    # монет пригласившему за 1 друга
+REFERRAL_NEW_USER_COINS = 15  # приветственный бонус монет приглашённому другу
 
 # Настройки игры «Альянс»
 STARTING_COINS = 50
@@ -122,7 +128,6 @@ rps_games: dict[str, dict] = {}
 # Активные игры «Крестики-нолики» в чатах
 ttt_games: dict[str, dict] = {}
 
-
 # ================= ВСПОМОГАТЕЛЬНЫЕ ФУНКЦИИ =================
 def format_duration(seconds: int) -> str:
     seconds = max(0, int(seconds))
@@ -134,43 +139,79 @@ def format_duration(seconds: int) -> str:
         return f"{mins} мин {secs} сек"
     return f"{secs} сек"
 
-
 def format_cost(cost: dict[str, int]) -> str:
     parts = [f"{amount} {RESOURCE_NAMES[res]}" for res, amount in cost.items() if amount > 0]
     return ", ".join(parts)
 
-
 def get_sawmill_cost(target_level: int) -> dict[str, int]:
     return {"coins": 25 * (2 ** (target_level - 1))}
 
-
 def get_sawmill_yield(level: int) -> int:
     return 1 * (2 ** (level - 1))
-
 
 def get_mine_cost(target_level: int) -> dict[str, int]:
     mult = 2 ** (target_level - 1)
     return {"coins": 25 * mult, "wood": 25 * mult}
 
-
 def get_mine_mult(level: int) -> int:
     return 2 ** (level - 1)
-
 
 def get_forge_cost(target_level: int) -> dict[str, int]:
     mult = 2 ** (target_level - 1)
     return {"coins": 35 * mult, "wood": 25 * mult, "coal": 10 * mult}
 
-
 def get_forge_inputs(level: int) -> dict[str, int]:
     mult = 2 ** (level - 1)
     return {"coal": 6 * mult, "iron": 3 * mult}
-
 
 def get_forge_output_range(level: int) -> tuple[int, int]:
     mult = 2 ** (level - 1)
     return (1 * mult, 2 * mult)
 
+def parse_user_identifier(raw: str | None) -> tuple[str | None, int | str | None]:
+    """
+    Разбирает ввод пользователя: числовой Telegram ID, @юзернейм или ссылку t.me/username.
+    Возвращает ("id", int_id), ("username", "@username") или (None, None).
+    """
+    if not raw:
+        return None, None
+    text = raw.strip()
+    if text.isdigit():
+        return "id", int(text)
+    m = re.fullmatch(r"(?:https?://)?t\.me/([A-Za-z0-9_]{3,32})/?", text, flags=re.IGNORECASE)
+    if m:
+        return "username", f"@{m.group(1)}"
+    if text.startswith("@"):
+        uname = text[1:].strip()
+        if re.fullmatch(r"[A-Za-z0-9_]{3,32}", uname):
+            return "username", f"@{uname}"
+    return None, None
+
+def extract_text_mention_user(message: Message):
+    """
+    Извлекает пользователя из entity типа text_mention (упоминание без @юзернейма)
+    и возвращает (User, текст_без_упоминания) с корректным учётом UTF-16 смещений.
+    """
+    if not message.text or not message.entities:
+        return None, None
+    for ent in message.entities:
+        if ent.type == "text_mention" and ent.user:
+            encoded = message.text.encode("utf-16-le")
+            start = ent.offset * 2
+            end = (ent.offset + ent.length) * 2
+            cleaned = (
+                encoded[:start].decode("utf-16-le", errors="ignore")
+                + " "
+                + encoded[end:].decode("utf-16-le", errors="ignore")
+            )
+            return ent.user, cleaned
+    return None, None
+
+def format_user_label(user_row, fallback_id: int | None = None) -> str:
+    if user_row:
+        uname = html.escape(user_row["username"] or "Без юзернейма")
+        return f"{uname} (<code>{user_row['user_id']}</code>)"
+    return f"<code>{fallback_id}</code>"
 
 # ================= РАБОТА С БАЗОЙ ДАННЫХ =================
 def init_db():
@@ -186,7 +227,10 @@ def init_db():
                 tickets INTEGER DEFAULT 0,
                 channel_link TEXT DEFAULT 'Не указана',
                 started INTEGER DEFAULT 0,
-                last_daily_ticket INTEGER DEFAULT 0
+                last_daily_ticket INTEGER DEFAULT 0,
+                referred_by INTEGER DEFAULT 0,
+                referral_count INTEGER DEFAULT 0,
+                referral_rewarded INTEGER DEFAULT 0
             )
         """)
         cursor.execute("PRAGMA table_info(users)")
@@ -197,6 +241,12 @@ def init_db():
             cursor.execute("ALTER TABLE users ADD COLUMN started INTEGER DEFAULT 1")
         if "last_daily_ticket" not in user_cols:
             cursor.execute(f"ALTER TABLE users ADD COLUMN last_daily_ticket INTEGER DEFAULT {now_ts}")
+        if "referred_by" not in user_cols:
+            cursor.execute("ALTER TABLE users ADD COLUMN referred_by INTEGER DEFAULT 0")
+        if "referral_count" not in user_cols:
+            cursor.execute("ALTER TABLE users ADD COLUMN referral_count INTEGER DEFAULT 0")
+        if "referral_rewarded" not in user_cols:
+            cursor.execute("ALTER TABLE users ADD COLUMN referral_rewarded INTEGER DEFAULT 0")
 
         cursor.execute("""
             CREATE TABLE IF NOT EXISTS wins (
@@ -231,7 +281,8 @@ def init_db():
             CREATE TABLE IF NOT EXISTS groups (
                 chat_id INTEGER PRIMARY KEY,
                 title TEXT DEFAULT '',
-                username TEXT DEFAULT ''
+                username TEXT DEFAULT '',
+                win_notify INTEGER DEFAULT 1
             )
         """)
         cursor.execute("PRAGMA table_info(groups)")
@@ -240,6 +291,8 @@ def init_db():
             cursor.execute("ALTER TABLE groups ADD COLUMN title TEXT DEFAULT ''")
         if "username" not in group_cols:
             cursor.execute("ALTER TABLE groups ADD COLUMN username TEXT DEFAULT ''")
+        if "win_notify" not in group_cols:
+            cursor.execute("ALTER TABLE groups ADD COLUMN win_notify INTEGER DEFAULT 1")
 
         cursor.execute("""
             CREATE TABLE IF NOT EXISTS ticket_history (
@@ -314,7 +367,6 @@ def init_db():
 
         conn.commit()
 
-
 def ensure_alliance_player(user_id: int):
     now_ts = int(time.time())
     with sqlite3.connect(DB_PATH) as conn:
@@ -329,7 +381,6 @@ def ensure_alliance_player(user_id: int):
                 (user_id, STARTING_COINS, now_ts),
             )
             conn.commit()
-
 
 def update_energy_regen(user_id: int):
     """
@@ -364,7 +415,6 @@ def update_energy_regen(user_id: int):
             )
             conn.commit()
 
-
 def get_alliance_player(user_id: int):
     ensure_alliance_player(user_id)
     update_energy_regen(user_id)
@@ -374,16 +424,13 @@ def get_alliance_player(user_id: int):
         cursor.execute("SELECT * FROM alliance_players WHERE user_id = ?", (user_id,))
         return cursor.fetchone()
 
-
 def get_owned_armors(player) -> list[str]:
     raw = player["owned_armors"] or ""
     return [x for x in raw.split(",") if x in ARMORS]
 
-
 def get_owned_weapons(player) -> list[str]:
     raw = player["owned_weapons"] or ""
     return [x for x in raw.split(",") if x in WEAPONS]
-
 
 def get_total_defense(player) -> int:
     base_def = player["defense"]
@@ -392,14 +439,12 @@ def get_total_defense(player) -> int:
         return base_def + ARMORS[eq]["defense"]
     return base_def
 
-
 def get_total_damage(player) -> int:
     base_dmg = player["damage"]
     eq = player["equipped_weapon"] or ""
     if eq in WEAPONS:
         return base_dmg + WEAPONS[eq]["damage"]
     return base_dmg
-
 
 def add_coins(user_id: int, amount: int, reason: str = "") -> tuple[bool, int, int]:
     """
@@ -432,7 +477,6 @@ def add_coins(user_id: int, amount: int, reason: str = "") -> tuple[bool, int, i
             )
         conn.commit()
         return True, actual_delta, new_balance
-
 
 def modify_resources(user_id: int, changes: dict[str, int], reason: str = "") -> bool:
     """
@@ -484,7 +528,6 @@ def modify_resources(user_id: int, changes: dict[str, int], reason: str = "") ->
         conn.commit()
         return True
 
-
 def collect_sawmill_if_ready(user_id: int) -> tuple[int, int]:
     player = get_alliance_player(user_id)
     level = player["sawmill_level"]
@@ -514,7 +557,6 @@ def collect_sawmill_if_ready(user_id: int) -> tuple[int, int]:
 
     next_in = SAWMILL_CYCLE_SECONDS - (elapsed % SAWMILL_CYCLE_SECONDS)
     return 0, next_in
-
 
 def register_or_update_user(
     user_id: int,
@@ -551,6 +593,120 @@ def register_or_update_user(
         conn.commit()
     ensure_alliance_player(user_id)
 
+def set_referrer_if_eligible(user_id: int, referrer_id: int) -> bool:
+    """
+    Привязывает пригласившего (referrer_id) к пользователю, если:
+    - referrer_id != user_id
+    - referrer существует в базе
+    - у пользователя ещё не указан referred_by и награда не выдана
+    """
+    if referrer_id <= 0 or referrer_id == user_id:
+        return False
+    with sqlite3.connect(DB_PATH) as conn:
+        cursor = conn.cursor()
+        cursor.execute("SELECT user_id FROM users WHERE user_id = ?", (referrer_id,))
+        if not cursor.fetchone():
+            return False
+        cursor.execute(
+            "SELECT referred_by, referral_rewarded FROM users WHERE user_id = ?",
+            (user_id,),
+        )
+        row = cursor.fetchone()
+        if not row:
+            return False
+        if (row[0] or 0) > 0 or (row[1] or 0) == 1:
+            return False
+        cursor.execute(
+            "UPDATE users SET referred_by = ? WHERE user_id = ?",
+            (referrer_id, user_id),
+        )
+        conn.commit()
+        return True
+
+def claim_referral_reward(user_id: int) -> tuple[bool, int]:
+    """
+    Начисляет награду пригласившему и приветственный бонус новому пользователю.
+    Возвращает (начислено_ли, referrer_id).
+    """
+    with sqlite3.connect(DB_PATH) as conn:
+        cursor = conn.cursor()
+        cursor.execute(
+            "SELECT referred_by, referral_rewarded FROM users WHERE user_id = ?",
+            (user_id,),
+        )
+        row = cursor.fetchone()
+        if not row:
+            return False, 0
+        referrer_id, rewarded = row[0] or 0, row[1] or 0
+        if referrer_id <= 0 or rewarded == 1 or referrer_id == user_id:
+            return False, 0
+        cursor.execute(
+            "UPDATE users SET referral_rewarded = 1 WHERE user_id = ?",
+            (user_id,),
+        )
+        cursor.execute(
+            "UPDATE users SET referral_count = referral_count + 1 WHERE user_id = ?",
+            (referrer_id,),
+        )
+        conn.commit()
+
+    if REFERRAL_REWARD_TICKETS > 0:
+        add_tickets(referrer_id, REFERRAL_REWARD_TICKETS, reason="Реферальный бонус за приглашение друга")
+    if REFERRAL_REWARD_COINS > 0:
+        add_coins(referrer_id, REFERRAL_REWARD_COINS, reason="Реферальный бонус за приглашение друга")
+    if REFERRAL_NEW_USER_COINS > 0:
+        add_coins(user_id, REFERRAL_NEW_USER_COINS, reason="Бонус за переход по реферальной ссылке")
+    return True, referrer_id
+
+async def finalize_referral_if_pending(user_id: int, username: str | None):
+    ok, referrer_id = claim_referral_reward(user_id)
+    if not ok:
+        return
+    uname_display = html.escape(f"@{username}" if username else f"ID {user_id}")
+    try:
+        await bot.send_message(
+            referrer_id,
+            f"🎉 <b>Новый реферал!</b>\n\n"
+            f"По вашей ссылке присоединился игрок {uname_display}!\n"
+            f"Вам начислено:\n"
+            f"• 🎟 <b>+{REFERRAL_REWARD_TICKETS} билет</b>\n"
+            f"• 🪙 <b>+{REFERRAL_REWARD_COINS} монет</b>",
+            parse_mode="HTML",
+        )
+    except Exception:
+        pass
+
+def get_invited_users(referrer_id: int, limit: int = 10):
+    with sqlite3.connect(DB_PATH) as conn:
+        conn.row_factory = sqlite3.Row
+        cursor = conn.cursor()
+        cursor.execute(
+            """
+            SELECT user_id, username, full_name
+            FROM users
+            WHERE referred_by = ? AND referral_rewarded = 1
+            ORDER BY user_id DESC
+            LIMIT ?
+            """,
+            (referrer_id, limit),
+        )
+        return cursor.fetchall()
+
+def get_referral_leaderboard(limit: int = 10):
+    with sqlite3.connect(DB_PATH) as conn:
+        conn.row_factory = sqlite3.Row
+        cursor = conn.cursor()
+        cursor.execute(
+            """
+            SELECT user_id, username, full_name, referral_count
+            FROM users
+            WHERE referral_count > 0
+            ORDER BY referral_count DESC, user_id ASC
+            LIMIT ?
+            """,
+            (limit,),
+        )
+        return cursor.fetchall()
 
 def get_user(user_id: int):
     with sqlite3.connect(DB_PATH) as conn:
@@ -559,6 +715,25 @@ def get_user(user_id: int):
         cursor.execute("SELECT * FROM users WHERE user_id = ?", (user_id,))
         return cursor.fetchone()
 
+def find_user_by_identifier(raw: str | None):
+    kind, value = parse_user_identifier(raw)
+    if kind == "id":
+        return get_user(value)
+    if kind == "username":
+        with sqlite3.connect(DB_PATH) as conn:
+            conn.row_factory = sqlite3.Row
+            cursor = conn.cursor()
+            cursor.execute(
+                """
+                SELECT * FROM users
+                WHERE LOWER(username) = LOWER(?)
+                ORDER BY started DESC, user_id DESC
+                LIMIT 1
+                """,
+                (value,),
+            )
+            return cursor.fetchone()
+    return None
 
 def get_started_users():
     with sqlite3.connect(DB_PATH) as conn:
@@ -567,14 +742,12 @@ def get_started_users():
         cursor.execute("SELECT * FROM users WHERE started = 1")
         return cursor.fetchall()
 
-
 def get_all_admins():
     with sqlite3.connect(DB_PATH) as conn:
         conn.row_factory = sqlite3.Row
         cursor = conn.cursor()
         cursor.execute("SELECT * FROM users WHERE role = 'admin'")
         return cursor.fetchall()
-
 
 def save_group(chat_id: int, title: str | None = None, username: str | None = None):
     title_val = title or ""
@@ -592,11 +765,10 @@ def save_group(chat_id: int, title: str | None = None, username: str | None = No
             )
         else:
             cursor.execute(
-                "INSERT INTO groups (chat_id, title, username) VALUES (?, ?, ?)",
+                "INSERT INTO groups (chat_id, title, username, win_notify) VALUES (?, ?, ?, 1)",
                 (chat_id, title_val, username_val),
             )
         conn.commit()
-
 
 def remove_group(chat_id: int):
     with sqlite3.connect(DB_PATH) as conn:
@@ -604,13 +776,25 @@ def remove_group(chat_id: int):
         cursor.execute("DELETE FROM groups WHERE chat_id = ?", (chat_id,))
         conn.commit()
 
-
 def get_all_groups() -> list[int]:
     with sqlite3.connect(DB_PATH) as conn:
         cursor = conn.cursor()
         cursor.execute("SELECT chat_id FROM groups")
         return [row[0] for row in cursor.fetchall()]
 
+def get_win_notify_groups() -> list[int]:
+    """Возвращает chat_id только тех чатов, где рассылка выигрышей звёзд в «Монетке» включена."""
+    with sqlite3.connect(DB_PATH) as conn:
+        cursor = conn.cursor()
+        cursor.execute("SELECT chat_id FROM groups WHERE COALESCE(win_notify, 1) = 1")
+        return [row[0] for row in cursor.fetchall()]
+
+def set_group_win_notify(chat_id: int, enabled: bool):
+    val = 1 if enabled else 0
+    with sqlite3.connect(DB_PATH) as conn:
+        cursor = conn.cursor()
+        cursor.execute("UPDATE groups SET win_notify = ? WHERE chat_id = ?", (val, chat_id))
+        conn.commit()
 
 def get_all_groups_info():
     with sqlite3.connect(DB_PATH) as conn:
@@ -618,7 +802,6 @@ def get_all_groups_info():
         cursor = conn.cursor()
         cursor.execute("SELECT * FROM groups")
         return cursor.fetchall()
-
 
 def set_role(user_id: int, role: str):
     with sqlite3.connect(DB_PATH) as conn:
@@ -632,7 +815,6 @@ def set_role(user_id: int, role: str):
                 (user_id, role),
             )
         conn.commit()
-
 
 def add_tickets(user_id: int, amount: int, reason: str = "") -> tuple[bool, int, int]:
     created_at = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
@@ -657,7 +839,6 @@ def add_tickets(user_id: int, amount: int, reason: str = "") -> tuple[bool, int,
         conn.commit()
         return True, actual_delta, new_balance
 
-
 def get_ticket_history(user_id: int | None = None, limit: int = 20):
     with sqlite3.connect(DB_PATH) as conn:
         conn.row_factory = sqlite3.Row
@@ -671,7 +852,6 @@ def get_ticket_history(user_id: int | None = None, limit: int = 20):
             )
         return cursor.fetchall()
 
-
 def update_channel_link(user_id: int, link: str):
     with sqlite3.connect(DB_PATH) as conn:
         cursor = conn.cursor()
@@ -681,13 +861,26 @@ def update_channel_link(user_id: int, link: str):
         )
         conn.commit()
 
-
 def get_role(user_id: int) -> str:
     if user_id == OWNER_ID:
         return "owner"
     user = get_user(user_id)
     return user["role"] if user else "user"
 
+async def can_manage_chat_notifications(chat_id: int, user_id: int) -> bool:
+    """
+    Проверяет, имеет ли пользователь право включать/выключать рассылку выигрышей в чате:
+    - владелец бота
+    - администратор бота
+    - создатель или администратор этого чата
+    """
+    if user_id == OWNER_ID or get_role(user_id) == "admin":
+        return True
+    try:
+        member = await bot.get_chat_member(chat_id=chat_id, user_id=user_id)
+        return member.status in {"creator", "administrator"}
+    except Exception:
+        return False
 
 def record_win(user_id: int, username: str, role_text: str, choice_text: str, prize: str):
     created_at = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
@@ -698,7 +891,6 @@ def record_win(user_id: int, username: str, role_text: str, choice_text: str, pr
             (user_id, username, role_text, choice_text, prize, created_at),
         )
         conn.commit()
-
 
 def get_wins(user_id: int | None = None, limit: int = 20):
     with sqlite3.connect(DB_PATH) as conn:
@@ -713,13 +905,11 @@ def get_wins(user_id: int | None = None, limit: int = 20):
             )
         return cursor.fetchall()
 
-
 def parse_stars_from_prize(prize: str | None) -> int:
     if not prize:
         return 0
     match = re.search(r"\d+", prize)
     return int(match.group()) if match else 0
-
 
 def get_coin_leaderboard(limit: int = 10) -> list[dict]:
     with sqlite3.connect(DB_PATH) as conn:
@@ -757,7 +947,6 @@ def get_coin_leaderboard(limit: int = 10) -> list[dict]:
         key=lambda x: (-x["stars"], -x["wins"], x["user_id"]),
     )
     return ranked[:limit]
-
 
 def get_pvp_leaderboard(win_reasons: tuple[str, ...], loss_reasons: tuple[str, ...], limit: int = 10) -> list[dict]:
     all_reasons = win_reasons + loss_reasons
@@ -801,7 +990,6 @@ def get_pvp_leaderboard(win_reasons: tuple[str, ...], loss_reasons: tuple[str, .
         key=lambda x: (-x["wins"], x["losses"], x["user_id"]),
     )
     return ranked[:limit]
-
 
 def get_bot_info_stats() -> dict:
     with sqlite3.connect(DB_PATH) as conn:
@@ -855,6 +1043,8 @@ def get_bot_info_stats() -> dict:
         admins_count = cursor.fetchone()[0]
         cursor.execute("SELECT COUNT(*) FROM groups")
         groups_count = cursor.fetchone()[0]
+        cursor.execute("SELECT COALESCE(SUM(referral_count), 0) FROM users")
+        total_referrals = cursor.fetchone()[0]
 
     return {
         "total_stars": total_stars,
@@ -870,8 +1060,8 @@ def get_bot_info_stats() -> dict:
         "started_users": started_users,
         "admins_count": admins_count,
         "groups_count": groups_count,
+        "total_referrals": total_referrals,
     }
-
 
 def record_message(user_id: int, chat_id: int) -> int:
     now_ts = int(time.time())
@@ -886,7 +1076,6 @@ def record_message(user_id: int, chat_id: int) -> int:
         conn.commit()
         return total
 
-
 def get_message_stats(user_id: int) -> tuple[int, int]:
     day_ago = int(time.time()) - DAILY_BONUS_SECONDS
     with sqlite3.connect(DB_PATH) as conn:
@@ -899,7 +1088,6 @@ def get_message_stats(user_id: int) -> tuple[int, int]:
         )
         last_day = cursor.fetchone()[0]
         return total, last_day
-
 
 def get_chat_top_stats(chat_id: int, limit: int = 15):
     day_ago = int(time.time()) - DAILY_BONUS_SECONDS
@@ -925,7 +1113,6 @@ def get_chat_top_stats(chat_id: int, limit: int = 15):
         )
         return cursor.fetchall()
 
-
 def format_display_name(user_row) -> str:
     username = user_row["username"] if user_row["username"] else "Без юзернейма"
     full_name = user_row["full_name"] if user_row["full_name"] else ""
@@ -934,7 +1121,6 @@ def format_display_name(user_row) -> str:
     if full_name:
         return html.escape(full_name)
     return f"ID {user_row['user_id']}"
-
 
 def build_leaderboard_text(game_key: str) -> str:
     medals = {1: "🥇", 2: "🥈", 3: "🥉"}
@@ -984,7 +1170,6 @@ def build_leaderboard_text(game_key: str) -> str:
         )
     return "\n".join(lines)
 
-
 async def build_chats_list_text() -> str:
     groups = get_all_groups_info()
     if not groups:
@@ -1016,7 +1201,6 @@ async def build_chats_list_text() -> str:
 
     return "\n".join(lines)
 
-
 # ================= ПРОВЕРКА ПОДПИСКИ =================
 async def is_subscribed(user_id: int) -> bool:
     if user_id == OWNER_ID:
@@ -1027,13 +1211,11 @@ async def is_subscribed(user_id: int) -> bool:
     except Exception:
         return False
 
-
 def get_sub_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text="📢 Подписаться на канал", url=REQUIRED_CHANNEL_URL)],
         [InlineKeyboardButton(text="✅ Проверить подписку", callback_data="check_sub")],
     ])
-
 
 async def ensure_subscribed_message(message: Message) -> bool:
     if await is_subscribed(message.from_user.id):
@@ -1044,7 +1226,6 @@ async def ensure_subscribed_message(message: Message) -> bool:
         reply_markup=get_sub_keyboard(),
     )
     return False
-
 
 # ================= СОСТОЯНИЯ (FSM) =================
 class AdminStates(StatesGroup):
@@ -1064,37 +1245,47 @@ class AdminStates(StatesGroup):
     waiting_take_coin_amount = State()
     waiting_channel_link = State()
 
-
 # ================= КЛАВИАТУРЫ =================
 def get_main_menu(role: str) -> ReplyKeyboardMarkup:
     if role == "owner":
         buttons = [
             [KeyboardButton(text="⚔️ Альянс")],
-            [KeyboardButton(text="👤 Мой профиль"), KeyboardButton(text="👑 Профили админов")],
+            [KeyboardButton(text="👤 Мой профиль"), KeyboardButton(text="👥 Рефералы")],
             [KeyboardButton(text="🎟 Билеты"), KeyboardButton(text="🛒 Купить билеты")],
             [KeyboardButton(text="🎮 Мини-игры"), KeyboardButton(text="💬 Список чатов")],
             [KeyboardButton(text="📊 История билетов"), KeyboardButton(text="📜 История выигрышей")],
             [KeyboardButton(text="📢 Рассылка админам"), KeyboardButton(text="📣 Рассылка всем")],
             [KeyboardButton(text="💬 Написать в чаты"), KeyboardButton(text="ℹ️ Информация по боту")],
+            [KeyboardButton(text="👑 Профили админов")],
             [KeyboardButton(text="➕ Добавить админа"), KeyboardButton(text="➖ Удалить админа")],
         ]
     elif role == "admin":
         buttons = [
             [KeyboardButton(text="⚔️ Альянс")],
-            [KeyboardButton(text="👤 Мой профиль"), KeyboardButton(text="🔗 Изменить канал")],
-            [KeyboardButton(text="🎮 Мини-игры"), KeyboardButton(text="🛒 Купить билеты")],
+            [KeyboardButton(text="👤 Мой профиль"), KeyboardButton(text="👥 Рефералы")],
+            [KeyboardButton(text="🔗 Изменить канал"), KeyboardButton(text="🛒 Купить билеты")],
+            [KeyboardButton(text="🎮 Мини-игры"), KeyboardButton(text="💬 Список чатов")],
             [KeyboardButton(text="📊 История билетов"), KeyboardButton(text="📜 История выигрышей")],
-            [KeyboardButton(text="💬 Список чатов")],
         ]
     else:
         buttons = [
             [KeyboardButton(text="⚔️ Альянс")],
-            [KeyboardButton(text="👤 Мой профиль"), KeyboardButton(text="🛒 Купить билеты")],
-            [KeyboardButton(text="🎮 Мини-игры"), KeyboardButton(text="💬 Список чатов")],
+            [KeyboardButton(text="👤 Мой профиль"), KeyboardButton(text="👥 Рефералы")],
+            [KeyboardButton(text="🎮 Мини-игры"), KeyboardButton(text="🛒 Купить билеты")],
             [KeyboardButton(text="📊 История билетов"), KeyboardButton(text="📜 История выигрышей")],
+            [KeyboardButton(text="💬 Список чатов")],
         ]
     return ReplyKeyboardMarkup(keyboard=buttons, resize_keyboard=True)
 
+def get_referral_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="🏆 Топ рефоводов", callback_data="ref:top")],
+    ])
+
+def get_referral_top_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="⬅️ Назад к рефералам", callback_data="ref:menu")],
+    ])
 
 def get_alliance_menu(role: str) -> ReplyKeyboardMarkup:
     buttons = [
@@ -1106,7 +1297,6 @@ def get_alliance_menu(role: str) -> ReplyKeyboardMarkup:
         buttons.append([KeyboardButton(text="💰 Управление монетами")])
     buttons.append([KeyboardButton(text="⬅️ В главное меню")])
     return ReplyKeyboardMarkup(keyboard=buttons, resize_keyboard=True)
-
 
 def get_kingdom_keyboard(player) -> InlineKeyboardMarkup:
     sw_lvl = player["sawmill_level"]
@@ -1121,7 +1311,6 @@ def get_kingdom_keyboard(player) -> InlineKeyboardMarkup:
         [InlineKeyboardButton(text=fg_label, callback_data="al:forge")],
         [InlineKeyboardButton(text="🛡 Магазин оружия и брони", callback_data="al:shop")],
     ])
-
 
 def get_expedition_keyboard(status: str) -> InlineKeyboardMarkup:
     if status == "ready":
@@ -1141,13 +1330,11 @@ def get_expedition_keyboard(status: str) -> InlineKeyboardMarkup:
         [InlineKeyboardButton(text="🔄 Обновить статус", callback_data="al:expedition_refresh")],
     ])
 
-
 def get_city_event_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text="🚪 Войти в город (рискнуть)", callback_data="al:city_enter")],
         [InlineKeyboardButton(text="🚶 Пройти мимо", callback_data="al:city_pass")],
     ])
-
 
 def get_owner_coins_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=[
@@ -1156,7 +1343,6 @@ def get_owner_coins_keyboard() -> InlineKeyboardMarkup:
             InlineKeyboardButton(text="➖ Забрать монеты", callback_data="owner_coins:take"),
         ]
     ])
-
 
 def get_minigames_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=[
@@ -1172,7 +1358,6 @@ def get_minigames_keyboard() -> InlineKeyboardMarkup:
         ],
     ])
 
-
 def get_leaderboard_menu_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=[
         [
@@ -1186,7 +1371,6 @@ def get_leaderboard_menu_keyboard() -> InlineKeyboardMarkup:
             InlineKeyboardButton(text="⬅️ Назад к мини-играм", callback_data="menu:minigames"),
         ],
     ])
-
 
 def get_leaderboard_keyboard(game_key: str) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=[
@@ -1203,14 +1387,12 @@ def get_leaderboard_keyboard(game_key: str) -> InlineKeyboardMarkup:
         ],
     ])
 
-
 def get_chat_game_info_keyboard(game_key: str) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text="🏆 Таблица лидеров", callback_data=f"lb:{game_key}")],
         [InlineKeyboardButton(text="💬 Список чатов", callback_data="show_chats")],
         [InlineKeyboardButton(text="⬅️ Назад к мини-играм", callback_data="menu:minigames")],
     ])
-
 
 def get_owner_tickets_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=[
@@ -1223,14 +1405,12 @@ def get_owner_tickets_keyboard() -> InlineKeyboardMarkup:
         ],
     ])
 
-
 def get_ticket_history_owner_keyboard(mode: str) -> InlineKeyboardMarkup:
     if mode == "all":
         btn = InlineKeyboardButton(text="👤 Показать только мои", callback_data="th:my")
     else:
         btn = InlineKeyboardButton(text="📋 Показать все операции", callback_data="th:all")
     return InlineKeyboardMarkup(inline_keyboard=[[btn]])
-
 
 def get_coin_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=[
@@ -1242,14 +1422,12 @@ def get_coin_keyboard() -> InlineKeyboardMarkup:
         [InlineKeyboardButton(text="⬅️ Назад к мини-играм", callback_data="menu:minigames")],
     ])
 
-
 def get_coin_result_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text="🔄 Сыграть снова", callback_data="menu:coin")],
         [InlineKeyboardButton(text="🏆 Таблица лидеров", callback_data="lb_new:coin")],
         [InlineKeyboardButton(text="⬅️ Назад к мини-играм", callback_data="menu:minigames")],
     ])
-
 
 def get_rps_keyboard(game_id: str) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=[
@@ -1262,7 +1440,6 @@ def get_rps_keyboard(game_id: str) -> InlineKeyboardMarkup:
             InlineKeyboardButton(text="❌ Отменить / Отказаться", callback_data=f"rps_cancel:{game_id}"),
         ],
     ])
-
 
 def get_ttt_keyboard(game_id: str, board: list[str]) -> InlineKeyboardMarkup:
     symbols = {"": "⬜️", "X": "❌", "O": "⭕"}
@@ -1281,7 +1458,6 @@ def get_ttt_keyboard(game_id: str, board: list[str]) -> InlineKeyboardMarkup:
     rows.append([InlineKeyboardButton(text="❌ Отменить / Сдаться", callback_data=f"ttt_cancel:{game_id}")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
-
 def check_ttt_winner(board: list[str]) -> str | None:
     win_lines = [
         (0, 1, 2), (3, 4, 5), (6, 7, 8),
@@ -1295,32 +1471,206 @@ def check_ttt_winner(board: list[str]) -> str | None:
         return "draw"
     return None
 
-
-def parse_pvp_bet(text: str) -> tuple[str | None, int, str | None]:
-    parts = (text or "").strip().split()
-    if len(parts) == 1:
-        return "tickets", 1, None
-
+def parse_pvp_challenge_args(message: Message, cmd_example: str):
+    """
+    Разбирает цель (reply / @username / text_mention / ID) и ставку (tickets / coins, включая 0 монет).
+    Возвращает (target_kind, target_value, currency, bet, error_text).
+    """
     coin_words = {"монеты", "монет", "монета", "монетами", "coins", "coin", "м"}
     ticket_words = {"билеты", "билет", "tickets", "ticket", "б"}
-    arg1 = parts[1].lower()
 
-    if arg1 in ticket_words:
-        return "tickets", 1, None
+    mention_user, cleaned_text = extract_text_mention_user(message)
+    raw_text = cleaned_text if cleaned_text is not None else (message.text or "")
+    parts = raw_text.strip().split()
+    args = parts[1:] if len(parts) > 1 else []
 
-    if arg1 in coin_words:
-        if len(parts) < 3:
-            return None, 0, "Укажите сумму ставки в монетах. Пример:\n<code>/rps монеты 10</code> или <code>/ttt монеты 10</code>"
-        if not parts[2].isdigit() or int(parts[2]) <= 0:
-            return None, 0, "❌ Ставка в монетах должна быть целым положительным числом."
-        return "coins", int(parts[2]), None
+    target_kind = None   # "user_obj" | "username" | "id" | "reply"
+    target_value = None
+    currency = "tickets"
+    bet = 1
+    currency_set = False
 
-    return None, 0, (
-        "Неверный формат команды.\n"
-        "• На билет: просто ответьте командой (<code>/rps</code>, <code>/knb</code>, <code>/ttt</code>, <code>/xo</code>)\n"
-        "• На монеты: <code>/rps монеты 10</code> или <code>/ttt монеты 10</code>"
-    )
+    if mention_user is not None:
+        target_kind = "user_obj"
+        target_value = mention_user
 
+    i = 0
+    while i < len(args):
+        tok = args[i]
+        low = tok.lower()
+
+        # Вариант: "монеты 10" или "монеты 0"
+        if low in coin_words:
+            if currency_set:
+                return None, None, None, 0, "❌ Укажите ставку только один раз."
+            if i + 1 >= len(args) or not args[i + 1].isdigit() or int(args[i + 1]) < 0:
+                return None, None, None, 0, (
+                    f"Укажите сумму ставки в монетах (0 — бесплатная игра). Пример:\n"
+                    f"<code>{cmd_example} монеты 10</code> или <code>{cmd_example} @username монеты 0</code>"
+                )
+            currency = "coins"
+            bet = int(args[i + 1])
+            currency_set = True
+            i += 2
+            continue
+
+        # Вариант: "10 монет" или "0 монет"
+        if tok.isdigit() and i + 1 < len(args) and args[i + 1].lower() in coin_words:
+            if currency_set:
+                return None, None, None, 0, "❌ Укажите ставку только один раз."
+            if int(tok) < 0:
+                return None, None, None, 0, "❌ Ставка в монетах должна быть целым неотрицательным числом."
+            currency = "coins"
+            bet = int(tok)
+            currency_set = True
+            i += 2
+            continue
+
+        # Вариант: "билеты"
+        if low in ticket_words:
+            if currency_set:
+                return None, None, None, 0, "❌ Укажите ставку только один раз."
+            currency = "tickets"
+            bet = 1
+            currency_set = True
+            i += 1
+            continue
+
+        # Проверяем, является ли токен @юзернеймом, ссылкой t.me или Telegram ID
+        id_kind, id_val = parse_user_identifier(tok)
+        if id_kind == "username" or (id_kind == "id" and len(tok) >= 5):
+            if target_kind is not None:
+                return None, None, None, 0, "❌ Укажите только одного соперника."
+            target_kind = id_kind
+            target_value = id_val
+            i += 1
+            continue
+
+        return None, None, None, 0, (
+            "Неверный формат команды.\n"
+            f"• Ответом на сообщение: <code>{cmd_example}</code>, <code>{cmd_example} монеты 10</code> или <code>{cmd_example} монеты 0</code>\n"
+            f"• По @юзернейму: <code>{cmd_example} @username</code> или <code>{cmd_example} @username монеты 10</code>\n"
+            f"• По ID: <code>{cmd_example} 123456789</code> или <code>{cmd_example} 123456789 монеты 10</code>"
+        )
+
+    if target_kind is None:
+        if message.reply_to_message and message.reply_to_message.from_user:
+            target_kind = "reply"
+            target_value = message.reply_to_message.from_user
+        else:
+            return None, None, None, 0, (
+                "Чтобы бросить вызов, ответьте на сообщение игрока или укажите его @юзернейм / ID:\n"
+                f"• На 1 билет: <code>{cmd_example}</code> или <code>{cmd_example} @username</code>\n"
+                f"• На монеты: <code>{cmd_example} монеты 10</code> или <code>{cmd_example} @username монеты 0</code> (0 — бесплатно)"
+            )
+
+    return target_kind, target_value, currency, bet, None
+
+async def resolve_pvp_challenge(message: Message, cmd_example: str):
+    """
+    Общая проверка соперника, регистрации и баланса для PvP-игр (КНБ и Крестики-нолики).
+    Для игры на 0 монет (бесплатной) не требует /start и списания баланса.
+    Возвращает словарь {u_challenger, u_opponent, currency, bet, stake_label, is_free} или None.
+    """
+    target_kind, target_value, currency, bet, err = parse_pvp_challenge_args(message, cmd_example)
+    if err:
+        await message.reply(err, parse_mode="HTML")
+        return None
+
+    is_free = (currency == "coins" and bet == 0)
+
+    challenger = message.from_user
+    register_or_update_user(challenger.id, challenger.username, challenger.full_name)
+    u_challenger = get_user(challenger.id)
+
+    u_opponent = None
+    if target_kind in ("user_obj", "reply"):
+        opponent = target_value
+        if opponent.is_bot:
+            await message.reply("❌ Нельзя вызывать на дуэль бота.")
+            return None
+        if opponent.id == challenger.id:
+            await message.reply("❌ Нельзя играть против самого себя.")
+            return None
+        register_or_update_user(opponent.id, opponent.username, opponent.full_name)
+        u_opponent = get_user(opponent.id)
+    elif target_kind == "username":
+        u_opponent = find_user_by_identifier(target_value)
+        if not u_opponent:
+            bot_info = await bot.get_me()
+            await message.reply(
+                f"❌ Пользователь {html.escape(target_value)} не найден в базе бота.\n"
+                f"Попросите его написать /start в боте (https://t.me/{bot_info.username}) "
+                f"или отправьте команду ответом на его сообщение.",
+                parse_mode="HTML",
+            )
+            return None
+        if u_opponent["user_id"] == challenger.id:
+            await message.reply("❌ Нельзя играть против самого себя.")
+            return None
+    elif target_kind == "id":
+        u_opponent = get_user(target_value)
+        if not u_opponent:
+            bot_info = await bot.get_me()
+            await message.reply(
+                f"❌ Пользователь с ID <code>{target_value}</code> не найден в базе бота.\n"
+                f"Попросите его написать /start в боте (https://t.me/{bot_info.username}) "
+                f"или отправьте команду ответом на его сообщение.",
+                parse_mode="HTML",
+            )
+            return None
+        if u_opponent["user_id"] == challenger.id:
+            await message.reply("❌ Нельзя играть против самого себя.")
+            return None
+
+    if is_free:
+        stake_label = "0 монет (бесплатная игра)"
+    else:
+        if not u_challenger or u_challenger["started"] != 1:
+            bot_info = await bot.get_me()
+            await message.reply(f"❌ Сначала нажмите /start в боте: https://t.me/{bot_info.username}")
+            return None
+        if not u_opponent or u_opponent["started"] != 1:
+            bot_info = await bot.get_me()
+            await message.reply(
+                f"❌ Игрок {format_display_name(u_opponent)} ещё не нажал /start в боте: https://t.me/{bot_info.username}",
+                parse_mode="HTML",
+            )
+            return None
+
+        if currency == "tickets":
+            if u_challenger["tickets"] < bet:
+                await message.reply("❌ У вас недостаточно билетов для игры (нужен минимум 1 билет).")
+                return None
+            if u_opponent["tickets"] < bet:
+                await message.reply(
+                    f"❌ У игрока {format_display_name(u_opponent)} недостаточно билетов для игры (нужен минимум 1 билет).",
+                    parse_mode="HTML",
+                )
+                return None
+            stake_label = "1 билет"
+        else:
+            p_ch = get_alliance_player(challenger.id)
+            p_op = get_alliance_player(u_opponent["user_id"])
+            if p_ch["coins"] < bet:
+                await message.reply(f"❌ У вас недостаточно монет для ставки ({p_ch['coins']} из {bet}).")
+                return None
+            if p_op["coins"] < bet:
+                await message.reply(
+                    f"❌ У игрока {format_display_name(u_opponent)} недостаточно монет для ставки ({p_op['coins']} из {bet}).",
+                    parse_mode="HTML",
+                )
+                return None
+            stake_label = f"{bet} монет"
+
+    return {
+        "u_challenger": u_challenger,
+        "u_opponent": u_opponent,
+        "currency": currency,
+        "bet": bet,
+        "stake_label": stake_label,
+        "is_free": is_free,
+    }
 
 # ================= ОТСЛЕЖИВАНИЕ ДОБАВЛЕНИЯ В ЧАТЫ =================
 @router.my_chat_member()
@@ -1331,6 +1681,35 @@ async def on_bot_chat_member(event: ChatMemberUpdated):
         elif event.new_chat_member.status in {"left", "kicked"}:
             remove_group(event.chat.id)
 
+# ================= УПРАВЛЕНИЕ РАССЫЛКОЙ ВЫИГРЫШЕЙ В ЧАТЕ =================
+@router.message(F.chat.type.in_({"group", "supergroup"}), Command("win_notify_off"))
+async def cmd_win_notify_off(message: Message):
+    save_group(message.chat.id, message.chat.title, message.chat.username)
+    if not message.from_user:
+        return
+    if not await can_manage_chat_notifications(message.chat.id, message.from_user.id):
+        await message.reply("❌ Эта команда доступна только владельцу бота, администраторам бота и админам этого чата.")
+        return
+    set_group_win_notify(message.chat.id, False)
+    await message.reply(
+        "🔕 Рассылка сообщений о выигрыше звёзд в «Монетке» в этом чате <b>отключена</b>.\n"
+        "Чтобы включить обратно, введите /win_notify_on",
+        parse_mode="HTML",
+    )
+
+@router.message(F.chat.type.in_({"group", "supergroup"}), Command("win_notify_on"))
+async def cmd_win_notify_on(message: Message):
+    save_group(message.chat.id, message.chat.title, message.chat.username)
+    if not message.from_user:
+        return
+    if not await can_manage_chat_notifications(message.chat.id, message.from_user.id):
+        await message.reply("❌ Эта команда доступна только владельцу бота, администраторам бота и админам этого чата.")
+        return
+    set_group_win_notify(message.chat.id, True)
+    await message.reply(
+        "🔔 Рассылка сообщений о выигрыше звёзд в «Монетке» в этом чате <b>включена</b>.",
+        parse_mode="HTML",
+    )
 
 # ================= ОБЩИЕ ХЭНДЛЕРЫ =================
 @router.message(CommandStart())
@@ -1344,14 +1723,34 @@ async def cmd_start(message: Message, state: FSMContext):
         return
 
     await state.clear()
+    existing_user = get_user(message.from_user.id)
+    is_new_user = existing_user is None or existing_user["started"] == 0
+
     register_or_update_user(
         message.from_user.id,
         message.from_user.username,
         message.from_user.full_name,
         mark_started=True,
     )
+
+    # Обработка реферальной ссылки: /start ref_<id> или /start <id>
+    parts = (message.text or "").strip().split(maxsplit=1)
+    if is_new_user and len(parts) > 1:
+        payload = parts[1].strip()
+        ref_id = 0
+        if payload.startswith("ref_") and payload[4:].isdigit():
+            ref_id = int(payload[4:])
+        elif payload.isdigit():
+            ref_id = int(payload)
+        if ref_id > 0:
+            set_referrer_if_eligible(message.from_user.id, ref_id)
+
     if not await ensure_subscribed_message(message):
         return
+
+    # Начисляем реферальную награду только после подтверждённой подписки
+    await finalize_referral_if_pending(message.from_user.id, message.from_user.username)
+
     role = get_role(message.from_user.id)
 
     role_names = {
@@ -1366,7 +1765,6 @@ async def cmd_start(message: Message, state: FSMContext):
         reply_markup=get_main_menu(role),
     )
 
-
 @router.callback_query(F.data == "check_sub")
 async def cb_check_sub(callback: CallbackQuery):
     if await is_subscribed(callback.from_user.id):
@@ -1376,6 +1774,7 @@ async def cb_check_sub(callback: CallbackQuery):
             callback.from_user.full_name,
             mark_started=True,
         )
+        await finalize_referral_if_pending(callback.from_user.id, callback.from_user.username)
         role = get_role(callback.from_user.id)
         role_names = {
             "owner": "Владелец",
@@ -1393,7 +1792,6 @@ async def cb_check_sub(callback: CallbackQuery):
     else:
         await callback.answer("❌ Вы ещё не подписаны на канал!", show_alert=True)
 
-
 @router.message(F.chat.type == "private", F.text == "⬅️ В главное меню")
 async def back_to_main_menu(message: Message, state: FSMContext):
     await state.clear()
@@ -1405,6 +1803,93 @@ async def back_to_main_menu(message: Message, state: FSMContext):
         reply_markup=get_main_menu(role),
     )
 
+# ================= РЕФЕРАЛЬНАЯ СИСТЕМА =================
+async def build_referral_text(user_id: int) -> str:
+    user = get_user(user_id)
+    bot_info = await bot.get_me()
+    ref_link = f"https://t.me/{bot_info.username}?start=ref_{user_id}"
+    ref_count = user["referral_count"] if user else 0
+
+    lines = [
+        "<b>👥 Реферальная система</b>\n",
+        "Приглашайте друзей по вашей личной ссылке и получайте бонусы!\n",
+        "<b>Награды за каждого приглашённого друга:</b>",
+        f"• Вам: <b>+{REFERRAL_REWARD_TICKETS} билет</b> и <b>+{REFERRAL_REWARD_COINS} монет</b>",
+        f"• Другу: <b>+{REFERRAL_NEW_USER_COINS} монет</b> бонусом к стартовому балансу\n",
+        f"<b>Ваша реферальная ссылка:</b>\n<code>{ref_link}</code>\n",
+        f"• Приглашено друзей: <b>{ref_count}</b>",
+    ]
+
+    invited = get_invited_users(user_id, limit=10)
+    if invited:
+        lines.append("\n<b>Последние приглашённые:</b>")
+        for r in invited:
+            lines.append(f"• {format_display_name(r)}")
+
+    return "\n".join(lines)
+
+def build_referral_top_text() -> str:
+    rows = get_referral_leaderboard(limit=10)
+    if not rows:
+        return "<b>🏆 Топ рефоводов</b>\n\nПока никто не пригласил друзей."
+    medals = {1: "🥇", 2: "🥈", 3: "🥉"}
+    lines = ["<b>🏆 Топ рефоводов (топ 10):</b>\n"]
+    for idx, r in enumerate(rows, start=1):
+        prefix = medals.get(idx, f"{idx}.")
+        name = format_display_name(r)
+        lines.append(f"{prefix} {name} — приглашено: <b>{r['referral_count']}</b>")
+    return "\n".join(lines)
+
+@router.message(F.chat.type == "private", F.text == "👥 Рефералы")
+async def show_referrals(message: Message):
+    if not await ensure_subscribed_message(message):
+        return
+    register_or_update_user(
+        message.from_user.id,
+        message.from_user.username,
+        message.from_user.full_name,
+        mark_started=True,
+    )
+    text = await build_referral_text(message.from_user.id)
+    await message.answer(
+        text,
+        parse_mode="HTML",
+        disable_web_page_preview=True,
+        reply_markup=get_referral_keyboard(),
+    )
+
+@router.callback_query(F.data == "ref:menu")
+async def cb_ref_menu(callback: CallbackQuery):
+    if not await is_subscribed(callback.from_user.id):
+        await callback.answer(f"Сначала подпишитесь на {REQUIRED_CHANNEL}!", show_alert=True)
+        return
+    text = await build_referral_text(callback.from_user.id)
+    try:
+        await callback.message.edit_text(
+            text,
+            parse_mode="HTML",
+            disable_web_page_preview=True,
+            reply_markup=get_referral_keyboard(),
+        )
+    except Exception:
+        pass
+    await callback.answer()
+
+@router.callback_query(F.data == "ref:top")
+async def cb_ref_top(callback: CallbackQuery):
+    if not await is_subscribed(callback.from_user.id):
+        await callback.answer(f"Сначала подпишитесь на {REQUIRED_CHANNEL}!", show_alert=True)
+        return
+    text = build_referral_top_text()
+    try:
+        await callback.message.edit_text(
+            text,
+            parse_mode="HTML",
+            reply_markup=get_referral_top_keyboard(),
+        )
+    except Exception:
+        pass
+    await callback.answer()
 
 # ================= ИГРА «АЛЬЯНС» =================
 @router.message(F.chat.type == "private", F.text == "⚔️ Альянс")
@@ -1428,7 +1913,6 @@ async def open_alliance_menu(message: Message, state: FSMContext):
         parse_mode="HTML",
         reply_markup=get_alliance_menu(role),
     )
-
 
 @router.message(F.chat.type == "private", F.text == "🧍 Персонаж")
 async def show_alliance_character(message: Message):
@@ -1474,7 +1958,6 @@ async def show_alliance_character(message: Message):
         f"• 💎 Алмазы: <b>{player['diamonds']}</b>"
     )
     await message.answer(text, parse_mode="HTML")
-
 
 # --- ЗАРАБОТОК МОНЕТ (ПОХОД) ---
 def build_expedition_view(user_id: int) -> tuple[str, InlineKeyboardMarkup]:
@@ -1527,14 +2010,12 @@ def build_expedition_view(user_id: int) -> tuple[str, InlineKeyboardMarkup]:
     )
     return text, get_expedition_keyboard("ready")
 
-
 @router.message(F.chat.type == "private", F.text.in_({"🧭 Заработок монет", "Заработок монет", "Поход", "🧭 Поход"}))
 async def show_expedition_screen(message: Message):
     if not await ensure_subscribed_message(message):
         return
     text, kb = build_expedition_view(message.from_user.id)
     await message.answer(text, parse_mode="HTML", reply_markup=kb)
-
 
 @router.callback_query(F.data == "al:expedition_refresh")
 async def cb_expedition_refresh(callback: CallbackQuery):
@@ -1547,7 +2028,6 @@ async def cb_expedition_refresh(callback: CallbackQuery):
     except Exception:
         pass
     await callback.answer()
-
 
 @router.callback_query(F.data == "al:expedition_start")
 async def cb_expedition_start(callback: CallbackQuery):
@@ -1593,7 +2073,6 @@ async def cb_expedition_start(callback: CallbackQuery):
     except Exception:
         pass
 
-
 @router.callback_query(F.data == "al:expedition_claim")
 async def cb_expedition_claim(callback: CallbackQuery):
     user_id = callback.from_user.id
@@ -1606,7 +2085,6 @@ async def cb_expedition_claim(callback: CallbackQuery):
         await callback.answer("Поход ещё не завершён!", show_alert=True)
         return
 
-    # Выбираем случайный исход
     # 35% гоблин, 25% сокровище, 25% защита деревни, 15% заброшенный город
     roll = random.random() * 100
     if roll < 35:
@@ -1661,7 +2139,6 @@ async def cb_expedition_claim(callback: CallbackQuery):
         )
         kb = get_expedition_keyboard("ready")
     else:
-        # Интерактивное событие: Заброшенный город
         with sqlite3.connect(DB_PATH) as conn:
             conn.execute(
                 "UPDATE alliance_players SET expedition_end_ts = 0, expedition_pending_event = 'abandoned_city' WHERE user_id = ?",
@@ -1683,7 +2160,6 @@ async def cb_expedition_claim(callback: CallbackQuery):
         pass
     await callback.answer()
 
-
 @router.callback_query(F.data == "al:city_enter")
 async def cb_city_enter(callback: CallbackQuery):
     user_id = callback.from_user.id
@@ -1699,7 +2175,6 @@ async def cb_city_enter(callback: CallbackQuery):
         conn.execute("UPDATE alliance_players SET expedition_pending_event = '' WHERE user_id = ?", (user_id,))
         conn.commit()
 
-    # 50% найти клад (10-50 монет), 50% ловушка (потеря 0-15 монет)
     if random.random() < 0.5:
         gain = random.randint(10, 50)
         add_coins(user_id, gain, reason="Заброшенный город: сокровище")
@@ -1734,7 +2209,6 @@ async def cb_city_enter(callback: CallbackQuery):
         pass
     await callback.answer()
 
-
 @router.callback_query(F.data == "al:city_pass")
 async def cb_city_pass(callback: CallbackQuery):
     user_id = callback.from_user.id
@@ -1760,7 +2234,6 @@ async def cb_city_pass(callback: CallbackQuery):
     except Exception:
         pass
     await callback.answer()
-
 
 # --- КОРОЛЕВСТВО ---
 def build_kingdom_view(player) -> tuple[str, InlineKeyboardMarkup]:
@@ -1788,7 +2261,6 @@ def build_kingdom_view(player) -> tuple[str, InlineKeyboardMarkup]:
     )
     return text, get_kingdom_keyboard(player)
 
-
 @router.message(F.chat.type == "private", F.text == "🏰 Королевство")
 async def show_kingdom(message: Message):
     if not await ensure_subscribed_message(message):
@@ -1796,7 +2268,6 @@ async def show_kingdom(message: Message):
     player = get_alliance_player(message.from_user.id)
     text, kb = build_kingdom_view(player)
     await message.answer(text, parse_mode="HTML", reply_markup=kb)
-
 
 @router.callback_query(F.data == "al:kingdom")
 async def cb_kingdom(callback: CallbackQuery):
@@ -1810,7 +2281,6 @@ async def cb_kingdom(callback: CallbackQuery):
     except Exception:
         pass
     await callback.answer()
-
 
 # --- ЛЕСОПИЛКА ---
 def build_sawmill_view(user_id: int) -> tuple[str, InlineKeyboardMarkup]:
@@ -1864,7 +2334,6 @@ def build_sawmill_view(user_id: int) -> tuple[str, InlineKeyboardMarkup]:
     rows.append([InlineKeyboardButton(text="⬅️ Назад в королевство", callback_data="al:kingdom")])
     return text, InlineKeyboardMarkup(inline_keyboard=rows)
 
-
 @router.callback_query(F.data == "al:sawmill")
 async def cb_sawmill(callback: CallbackQuery):
     if not await is_subscribed(callback.from_user.id):
@@ -1876,7 +2345,6 @@ async def cb_sawmill(callback: CallbackQuery):
     except Exception:
         pass
     await callback.answer()
-
 
 @router.callback_query(F.data == "al:sawmill_collect")
 async def cb_sawmill_collect(callback: CallbackQuery):
@@ -1893,7 +2361,6 @@ async def cb_sawmill_collect(callback: CallbackQuery):
         await callback.message.edit_text(text, parse_mode="HTML", reply_markup=kb)
     except Exception:
         pass
-
 
 @router.callback_query(F.data == "al:sawmill_upgrade")
 async def cb_sawmill_upgrade(callback: CallbackQuery):
@@ -1940,7 +2407,6 @@ async def cb_sawmill_upgrade(callback: CallbackQuery):
         await callback.message.edit_text(text, parse_mode="HTML", reply_markup=kb)
     except Exception:
         pass
-
 
 # --- ШАХТА ---
 def build_mine_view(user_id: int) -> tuple[str, InlineKeyboardMarkup]:
@@ -2009,7 +2475,6 @@ def build_mine_view(user_id: int) -> tuple[str, InlineKeyboardMarkup]:
     rows.append([InlineKeyboardButton(text="⬅️ Назад в королевство", callback_data="al:kingdom")])
     return text, InlineKeyboardMarkup(inline_keyboard=rows)
 
-
 @router.callback_query(F.data == "al:mine")
 async def cb_mine(callback: CallbackQuery):
     if not await is_subscribed(callback.from_user.id):
@@ -2021,7 +2486,6 @@ async def cb_mine(callback: CallbackQuery):
     except Exception:
         pass
     await callback.answer()
-
 
 @router.callback_query(F.data.startswith("al:mine_dig:"))
 async def cb_mine_dig(callback: CallbackQuery):
@@ -2086,7 +2550,6 @@ async def cb_mine_dig(callback: CallbackQuery):
     except Exception:
         pass
 
-
 @router.callback_query(F.data == "al:mine_upgrade")
 async def cb_mine_upgrade(callback: CallbackQuery):
     user_id = callback.from_user.id
@@ -2117,7 +2580,6 @@ async def cb_mine_upgrade(callback: CallbackQuery):
         await callback.message.edit_text(text, parse_mode="HTML", reply_markup=kb)
     except Exception:
         pass
-
 
 # --- КУЗНИЦА ---
 def build_forge_view(user_id: int) -> tuple[str, InlineKeyboardMarkup]:
@@ -2175,7 +2637,6 @@ def build_forge_view(user_id: int) -> tuple[str, InlineKeyboardMarkup]:
     rows.append([InlineKeyboardButton(text="⬅️ Назад в королевство", callback_data="al:kingdom")])
     return text, InlineKeyboardMarkup(inline_keyboard=rows)
 
-
 @router.callback_query(F.data == "al:forge")
 async def cb_forge(callback: CallbackQuery):
     if not await is_subscribed(callback.from_user.id):
@@ -2187,7 +2648,6 @@ async def cb_forge(callback: CallbackQuery):
     except Exception:
         pass
     await callback.answer()
-
 
 @router.callback_query(F.data == "al:forge_smelt")
 async def cb_forge_smelt(callback: CallbackQuery):
@@ -2230,7 +2690,6 @@ async def cb_forge_smelt(callback: CallbackQuery):
     except Exception:
         pass
 
-
 @router.callback_query(F.data == "al:forge_collect")
 async def cb_forge_collect(callback: CallbackQuery):
     user_id = callback.from_user.id
@@ -2257,7 +2716,6 @@ async def cb_forge_collect(callback: CallbackQuery):
         await callback.message.edit_text(text, parse_mode="HTML", reply_markup=kb)
     except Exception:
         pass
-
 
 @router.callback_query(F.data == "al:forge_upgrade")
 async def cb_forge_upgrade(callback: CallbackQuery):
@@ -2292,7 +2750,6 @@ async def cb_forge_upgrade(callback: CallbackQuery):
         await callback.message.edit_text(text, parse_mode="HTML", reply_markup=kb)
     except Exception:
         pass
-
 
 # --- МАГАЗИН ОРУЖИЯ И БРОНИ ---
 def build_shop_view(user_id: int) -> tuple[str, InlineKeyboardMarkup]:
@@ -2346,7 +2803,6 @@ def build_shop_view(user_id: int) -> tuple[str, InlineKeyboardMarkup]:
     rows.append([InlineKeyboardButton(text="⬅️ Назад в королевство", callback_data="al:kingdom")])
     return "\n".join(lines), InlineKeyboardMarkup(inline_keyboard=rows)
 
-
 @router.callback_query(F.data == "al:shop")
 async def cb_shop(callback: CallbackQuery):
     if not await is_subscribed(callback.from_user.id):
@@ -2358,7 +2814,6 @@ async def cb_shop(callback: CallbackQuery):
     except Exception:
         pass
     await callback.answer()
-
 
 @router.callback_query(F.data.startswith("al:armor_buy:"))
 async def cb_armor_buy(callback: CallbackQuery):
@@ -2402,7 +2857,6 @@ async def cb_armor_buy(callback: CallbackQuery):
     except Exception:
         pass
 
-
 @router.callback_query(F.data.startswith("al:armor_eq:"))
 async def cb_armor_equip(callback: CallbackQuery):
     user_id = callback.from_user.id
@@ -2429,7 +2883,6 @@ async def cb_armor_equip(callback: CallbackQuery):
         await callback.message.edit_text(text, parse_mode="HTML", reply_markup=kb)
     except Exception:
         pass
-
 
 @router.callback_query(F.data.startswith("al:weapon_buy:"))
 async def cb_weapon_buy(callback: CallbackQuery):
@@ -2473,7 +2926,6 @@ async def cb_weapon_buy(callback: CallbackQuery):
     except Exception:
         pass
 
-
 @router.callback_query(F.data.startswith("al:weapon_eq:"))
 async def cb_weapon_equip(callback: CallbackQuery):
     user_id = callback.from_user.id
@@ -2501,7 +2953,6 @@ async def cb_weapon_equip(callback: CallbackQuery):
     except Exception:
         pass
 
-
 # --- УПРАВЛЕНИЕ МОНЕТАМИ (ВЛАДЕЛЕЦ) ---
 @router.message(F.chat.type == "private", F.text == "💰 Управление монетами")
 async def owner_coins_menu(message: Message):
@@ -2513,16 +2964,14 @@ async def owner_coins_menu(message: Message):
         reply_markup=get_owner_coins_keyboard(),
     )
 
-
 @router.callback_query(F.data == "owner_coins:give")
 async def cb_owner_give_coins(callback: CallbackQuery, state: FSMContext):
     if callback.from_user.id != OWNER_ID:
         await callback.answer("Недостаточно прав.", show_alert=True)
         return
     await state.set_state(AdminStates.waiting_give_coin_user_id)
-    await callback.message.answer("Введите Telegram ID пользователя, которому хотите выдать монеты:")
+    await callback.message.answer("Введите Telegram ID или @юзернейм пользователя, которому хотите выдать монеты:")
     await callback.answer()
-
 
 @router.callback_query(F.data == "owner_coins:take")
 async def cb_owner_take_coins(callback: CallbackQuery, state: FSMContext):
@@ -2530,24 +2979,30 @@ async def cb_owner_take_coins(callback: CallbackQuery, state: FSMContext):
         await callback.answer("Недостаточно прав.", show_alert=True)
         return
     await state.set_state(AdminStates.waiting_take_coin_user_id)
-    await callback.message.answer("Введите Telegram ID пользователя, у которого хотите забрать монеты:")
+    await callback.message.answer("Введите Telegram ID или @юзернейм пользователя, у которого хотите забрать монеты:")
     await callback.answer()
-
 
 @router.message(AdminStates.waiting_give_coin_user_id)
 async def ask_give_coin_amount(message: Message, state: FSMContext):
-    if not message.text or not message.text.isdigit():
-        await message.answer("❌ ID должен быть числом. Попробуйте ещё раз:")
+    kind, val = parse_user_identifier(message.text)
+    if kind is None:
+        await message.answer("❌ Введите корректный Telegram ID или @юзернейм. Попробуйте ещё раз:")
         return
-    target_id = int(message.text)
-    if not get_user(target_id):
-        await message.answer("❌ Этот пользователь ещё не появлялся в базе бота.")
+    user = find_user_by_identifier(message.text)
+    if not user:
+        await message.answer(
+            "❌ Пользователь не найден в базе бота. "
+            "Попросите его сначала написать /start (или сообщение в чате с ботом), либо укажите его Telegram ID."
+        )
         await state.clear()
         return
+    target_id = user["user_id"]
     await state.update_data(target_id=target_id)
     await state.set_state(AdminStates.waiting_give_coin_amount)
-    await message.answer("Введите количество монет для начисления:")
-
+    await message.answer(
+        f"Пользователь: {format_user_label(user)}\nВведите количество монет для начисления:",
+        parse_mode="HTML",
+    )
 
 @router.message(AdminStates.waiting_give_coin_amount)
 async def process_give_coin_amount(message: Message, state: FSMContext):
@@ -2560,33 +3015,39 @@ async def process_give_coin_amount(message: Message, state: FSMContext):
         return
     data = await state.get_data()
     target_id = data["target_id"]
+    user = get_user(target_id)
     _, delta, new_bal = add_coins(target_id, amount, reason="Выдано владельцем")
     await state.clear()
     await message.answer(
-        f"✅ Начислено <b>+{delta}</b> монет пользователю <code>{target_id}</code>.\n"
+        f"✅ Начислено <b>+{delta}</b> монет пользователю {format_user_label(user, target_id)}.\n"
         f"Текущий баланс: <b>{new_bal}</b>",
         parse_mode="HTML",
     )
 
-
 @router.message(AdminStates.waiting_take_coin_user_id)
 async def ask_take_coin_amount(message: Message, state: FSMContext):
-    if not message.text or not message.text.isdigit():
-        await message.answer("❌ ID должен быть числом. Попробуйте ещё раз:")
+    kind, val = parse_user_identifier(message.text)
+    if kind is None:
+        await message.answer("❌ Введите корректный Telegram ID или @юзернейм. Попробуйте ещё раз:")
         return
-    target_id = int(message.text)
-    if not get_user(target_id):
-        await message.answer("❌ Этот пользователь ещё не появлялся в базе бота.")
+    user = find_user_by_identifier(message.text)
+    if not user:
+        await message.answer(
+            "❌ Пользователь не найден в базе бота. "
+            "Попросите его сначала написать /start (или сообщение в чате с ботом), либо укажите его Telegram ID."
+        )
         await state.clear()
         return
+    target_id = user["user_id"]
     player = get_alliance_player(target_id)
     await state.update_data(target_id=target_id)
     await state.set_state(AdminStates.waiting_take_coin_amount)
     await message.answer(
-        f"У пользователя сейчас <b>{player['coins']}</b> монет.\nВведите количество монет для списания:",
+        f"Пользователь: {format_user_label(user)}\n"
+        f"У пользователя сейчас <b>{player['coins']}</b> монет.\n"
+        f"Введите количество монет для списания:",
         parse_mode="HTML",
     )
-
 
 @router.message(AdminStates.waiting_take_coin_amount)
 async def process_take_coin_amount(message: Message, state: FSMContext):
@@ -2599,14 +3060,14 @@ async def process_take_coin_amount(message: Message, state: FSMContext):
         return
     data = await state.get_data()
     target_id = data["target_id"]
+    user = get_user(target_id)
     _, delta, new_bal = add_coins(target_id, -amount, reason="Забрано владельцем")
     await state.clear()
     await message.answer(
-        f"✅ Списано <b>{delta}</b> монет у пользователя <code>{target_id}</code>.\n"
+        f"✅ Списано <b>{delta}</b> монет у пользователя {format_user_label(user, target_id)}.\n"
         f"Текущий баланс: <b>{new_bal}</b>",
         parse_mode="HTML",
     )
-
 
 # ================= ПОКУПКА БИЛЕТОВ, ЧАТЫ, ПРОФИЛЬ, ИСТОРИИ =================
 @router.message(F.chat.type == "private", F.text == "🛒 Купить билеты")
@@ -2616,13 +3077,13 @@ async def buy_tickets(message: Message):
     await message.answer(
         "Билеты — наградная и донатная валюта. Они начисляются за следующие действия:\n"
         "1. за победу в мини-играх в чате (КНБ или Крестики-нолики на билеты) вы получите 1 билет\n"
-        "2. каждые 24 часа вы получаете 1 билет автоматически\n\n"
+        "2. каждые 24 часа вы получаете 1 билет автоматически\n"
+        f"3. за каждого приглашённого друга по реферальной ссылке (+{REFERRAL_REWARD_TICKETS} билет и +{REFERRAL_REWARD_COINS} монет)\n\n"
         "Один билет стоит 5 рублей\n"
         "10 билетов = 45 рублей\n"
         "25 билетов = 100 рублей\n\n"
         "для покупки писать лично @yuiimp3"
     )
-
 
 @router.message(F.chat.type == "private", F.text == "💬 Список чатов")
 async def show_chats_list(message: Message):
@@ -2630,7 +3091,6 @@ async def show_chats_list(message: Message):
         return
     text = await build_chats_list_text()
     await message.answer(text, parse_mode="HTML", disable_web_page_preview=True)
-
 
 @router.callback_query(F.data == "show_chats")
 async def cb_show_chats(callback: CallbackQuery):
@@ -2640,7 +3100,6 @@ async def cb_show_chats(callback: CallbackQuery):
     text = await build_chats_list_text()
     await callback.message.answer(text, parse_mode="HTML", disable_web_page_preview=True)
     await callback.answer()
-
 
 @router.message(F.chat.type == "private", F.text == "👤 Мой профиль")
 async def show_my_profile(message: Message):
@@ -2657,6 +3116,7 @@ async def show_my_profile(message: Message):
     role = get_role(message.from_user.id)
     total_msgs, day_msgs = get_message_stats(message.from_user.id)
     safe_channel = html.escape(user["channel_link"] or "Не указана")
+    ref_count = user["referral_count"] or 0
 
     if role == "owner":
         text = (
@@ -2665,6 +3125,7 @@ async def show_my_profile(message: Message):
             f"• ID: <code>{user['user_id']}</code>\n"
             f"• 🎟 Билетов: <b>{user['tickets']}</b>\n"
             f"• 🪙 Монет: <b>{player['coins']}</b>\n"
+            f"• 👥 Рефералов: <b>{ref_count}</b>\n"
             f"• Сообщений за сутки: <b>{day_msgs}</b>\n"
             f"• Сообщений за всё время: <b>{total_msgs}</b>"
         )
@@ -2676,6 +3137,7 @@ async def show_my_profile(message: Message):
             f"• Канал: {safe_channel}\n"
             f"• 🎟 Билетов: <b>{user['tickets']}</b>\n"
             f"• 🪙 Монет: <b>{player['coins']}</b>\n"
+            f"• 👥 Рефералов: <b>{ref_count}</b>\n"
             f"• Сообщений за сутки: <b>{day_msgs}</b>\n"
             f"• Сообщений за всё время: <b>{total_msgs}</b>"
         )
@@ -2686,11 +3148,11 @@ async def show_my_profile(message: Message):
             f"• ID: <code>{user['user_id']}</code>\n"
             f"• 🎟 Билетов: <b>{user['tickets']}</b>\n"
             f"• 🪙 Монет: <b>{player['coins']}</b>\n"
+            f"• 👥 Рефералов: <b>{ref_count}</b>\n"
             f"• Сообщений за сутки: <b>{day_msgs}</b>\n"
             f"• Сообщений за всё время: <b>{total_msgs}</b>"
         )
     await message.answer(text, parse_mode="HTML")
-
 
 @router.message(F.chat.type == "private", F.text == "📜 История выигрышей")
 async def show_win_history(message: Message):
@@ -2723,7 +3185,6 @@ async def show_win_history(message: Message):
 
     await message.answer("\n".join(lines), parse_mode="HTML")
 
-
 def format_ticket_history_text(rows, is_global: bool) -> str:
     if not rows:
         return "История начисления и списания билетов пока пуста."
@@ -2750,7 +3211,6 @@ def format_ticket_history_text(rows, is_global: bool) -> str:
             )
     return "\n".join(lines)
 
-
 @router.message(F.chat.type == "private", F.text == "📊 История билетов")
 async def show_ticket_history(message: Message):
     if not await ensure_subscribed_message(message):
@@ -2766,7 +3226,6 @@ async def show_ticket_history(message: Message):
         rows = get_ticket_history(user_id=user_id, limit=20)
         text = format_ticket_history_text(rows, is_global=False)
         await message.answer(text, parse_mode="HTML")
-
 
 @router.callback_query(F.data.startswith("th:"))
 async def cb_ticket_history_toggle(callback: CallbackQuery):
@@ -2790,7 +3249,6 @@ async def cb_ticket_history_toggle(callback: CallbackQuery):
         pass
     await callback.answer()
 
-
 # ================= ФУНКЦИОНАЛ АДМИНА (ССЫЛКА НА КАНАЛ) =================
 @router.message(F.chat.type == "private", F.text == "🔗 Изменить канал")
 async def ask_channel_link(message: Message, state: FSMContext):
@@ -2804,14 +3262,12 @@ async def ask_channel_link(message: Message, state: FSMContext):
         parse_mode="Markdown",
     )
 
-
 @router.message(AdminStates.waiting_channel_link)
 async def save_channel_link(message: Message, state: FSMContext):
     link = message.text.strip()
     update_channel_link(message.from_user.id, link)
     await state.clear()
     await message.answer(f"✅ Ссылка на канал обновлена: {link}")
-
 
 # ================= ФУНКЦИОНАЛ ВЛАДЕЛЬЦА =================
 @router.message(F.chat.type == "private", F.text == "ℹ️ Информация по боту")
@@ -2841,33 +3297,53 @@ async def show_bot_info(message: Message):
         f"• ❌⭕ Крестики-нолики: <b>{s['ttt_coins_spent']}</b> монет\n\n"
         "<b>📈 Общая статистика:</b>\n"
         f"• Пользователей в базе: <b>{s['total_users']}</b> (нажали /start: <b>{s['started_users']}</b>)\n"
+        f"• Приглашено по рефералке: <b>{s['total_referrals']}</b>\n"
         f"• Администраторов: <b>{s['admins_count']}</b>\n"
         f"• Чатов с ботом: <b>{s['groups_count']}</b>"
     )
     await message.answer(text, parse_mode="HTML")
-
 
 @router.message(F.chat.type == "private", F.text == "➕ Добавить админа")
 async def ask_add_admin(message: Message, state: FSMContext):
     if message.from_user.id != OWNER_ID:
         return
     await state.set_state(AdminStates.waiting_add_admin_id)
-    await message.answer("Введите Telegram ID пользователя, которого хотите сделать администратором:")
-
+    await message.answer("Введите Telegram ID или @юзернейм пользователя, которого хотите сделать администратором:")
 
 @router.message(AdminStates.waiting_add_admin_id)
 async def process_add_admin(message: Message, state: FSMContext):
-    if not message.text or not message.text.isdigit():
-        await message.answer("❌ ID должен быть числом. Попробуйте ещё раз:")
+    kind, val = parse_user_identifier(message.text)
+    if kind is None:
+        await message.answer("❌ Введите корректный Telegram ID или @юзернейм. Попробуйте ещё раз:")
         return
-    target_id = int(message.text)
+
+    if kind == "id":
+        target_id = val
+        target_user = get_user(target_id)
+    else:
+        target_user = find_user_by_identifier(message.text)
+        if not target_user:
+            await message.answer(
+                f"❌ Пользователь {html.escape(val)} не найден в базе бота.\n"
+                f"Попросите его сначала написать /start (или сообщение в чате с ботом), либо укажите его Telegram ID.",
+                parse_mode="HTML",
+            )
+            await state.clear()
+            return
+        target_id = target_user["user_id"]
+
     if target_id == OWNER_ID:
         await message.answer("Вы уже Владелец.")
         await state.clear()
         return
+
     set_role(target_id, "admin")
+    target_user = get_user(target_id)
     await state.clear()
-    await message.answer(f"✅ Пользователь <code>{target_id}</code> назначен администратором.", parse_mode="HTML")
+    await message.answer(
+        f"✅ Пользователь {format_user_label(target_user, target_id)} назначен администратором.",
+        parse_mode="HTML",
+    )
     try:
         await bot.send_message(
             target_id,
@@ -2877,25 +3353,42 @@ async def process_add_admin(message: Message, state: FSMContext):
     except Exception:
         pass
 
-
 @router.message(F.chat.type == "private", F.text == "➖ Удалить админа")
 async def ask_remove_admin(message: Message, state: FSMContext):
     if message.from_user.id != OWNER_ID:
         return
     await state.set_state(AdminStates.waiting_remove_admin_id)
-    await message.answer("Введите Telegram ID администратора, которого хотите удалить:")
-
+    await message.answer("Введите Telegram ID или @юзернейм администратора, которого хотите удалить:")
 
 @router.message(AdminStates.waiting_remove_admin_id)
 async def process_remove_admin(message: Message, state: FSMContext):
-    if not message.text or not message.text.isdigit():
-        await message.answer("❌ ID должен быть числом. Попробуйте ещё раз:")
+    kind, val = parse_user_identifier(message.text)
+    if kind is None:
+        await message.answer("❌ Введите корректный Telegram ID или @юзернейм. Попробуйте ещё раз:")
         return
-    target_id = int(message.text)
-    set_role(target_id, "user")
-    await state.clear()
-    await message.answer(f"✅ Пользователь <code>{target_id}</code> удалён из администраторов.", parse_mode="HTML")
 
+    if kind == "id":
+        target_id = val
+        target_user = get_user(target_id)
+    else:
+        target_user = find_user_by_identifier(message.text)
+        if not target_user:
+            await message.answer(
+                f"❌ Пользователь {html.escape(val)} не найден в базе бота. "
+                f"Укажите его Telegram ID или проверьте правильность @юзернейма.",
+                parse_mode="HTML",
+            )
+            await state.clear()
+            return
+        target_id = target_user["user_id"]
+
+    set_role(target_id, "user")
+    target_user = get_user(target_id)
+    await state.clear()
+    await message.answer(
+        f"✅ Пользователь {format_user_label(target_user, target_id)} удалён из администраторов.",
+        parse_mode="HTML",
+    )
 
 @router.message(F.chat.type == "private", F.text == "👑 Профили админов")
 async def list_admin_profiles(message: Message):
@@ -2917,14 +3410,12 @@ async def list_admin_profiles(message: Message):
         )
     await message.answer("\n".join(lines), parse_mode="HTML")
 
-
 @router.message(F.chat.type == "private", F.text == "📢 Рассылка админам")
 async def ask_broadcast_admins(message: Message, state: FSMContext):
     if message.from_user.id != OWNER_ID:
         return
     await state.set_state(AdminStates.waiting_broadcast_admins_text)
     await message.answer("Отправьте сообщение, которое нужно разослать всем администраторам:")
-
 
 @router.message(AdminStates.waiting_broadcast_admins_text)
 async def process_broadcast_admins(message: Message, state: FSMContext):
@@ -2947,14 +3438,12 @@ async def process_broadcast_admins(message: Message, state: FSMContext):
             pass
     await message.answer(f"✅ Рассылка админам завершена. Доставлено: {sent} из {len(admins)}.")
 
-
 @router.message(F.chat.type == "private", F.text == "📣 Рассылка всем")
 async def ask_broadcast_all(message: Message, state: FSMContext):
     if message.from_user.id != OWNER_ID:
         return
     await state.set_state(AdminStates.waiting_broadcast_all_text)
     await message.answer("Отправьте сообщение, которое нужно разослать ВСЕМ пользователям бота:")
-
 
 @router.message(AdminStates.waiting_broadcast_all_text)
 async def process_broadcast_all(message: Message, state: FSMContext):
@@ -2977,7 +3466,6 @@ async def process_broadcast_all(message: Message, state: FSMContext):
             pass
     await message.answer(f"✅ Рассылка всем завершена. Доставлено: {sent} из {len(users)}.")
 
-
 @router.message(F.chat.type == "private", F.text == "💬 Написать в чаты")
 async def ask_broadcast_chats(message: Message, state: FSMContext):
     if message.from_user.id != OWNER_ID:
@@ -2988,7 +3476,6 @@ async def ask_broadcast_chats(message: Message, state: FSMContext):
         return
     await state.set_state(AdminStates.waiting_broadcast_chats_text)
     await message.answer(f"Отправьте сообщение (текст, фото и т.д.), которое бот перешлёт во все чаты ({len(groups)} шт.):")
-
 
 @router.message(AdminStates.waiting_broadcast_chats_text)
 async def process_broadcast_chats(message: Message, state: FSMContext):
@@ -3007,7 +3494,6 @@ async def process_broadcast_chats(message: Message, state: FSMContext):
             pass
     await message.answer(f"✅ Сообщение отправлено в чаты: {sent} из {len(groups)}.")
 
-
 # ================= УПРАВЛЕНИЕ БИЛЕТАМИ (ВЛАДЕЛЕЦ) =================
 @router.message(F.chat.type == "private", F.text == "🎟 Билеты")
 async def owner_tickets_menu(message: Message):
@@ -3019,16 +3505,14 @@ async def owner_tickets_menu(message: Message):
         reply_markup=get_owner_tickets_keyboard(),
     )
 
-
 @router.callback_query(F.data == "owner_tickets:give")
 async def cb_owner_give_tickets(callback: CallbackQuery, state: FSMContext):
     if callback.from_user.id != OWNER_ID:
         await callback.answer("Недостаточно прав.", show_alert=True)
         return
     await state.set_state(AdminStates.waiting_ticket_user_id)
-    await callback.message.answer("Введите Telegram ID пользователя, которому хотите дать билеты:")
+    await callback.message.answer("Введите Telegram ID или @юзернейм пользователя, которому хотите дать билеты:")
     await callback.answer()
-
 
 @router.callback_query(F.data == "owner_tickets:take")
 async def cb_owner_take_tickets(callback: CallbackQuery, state: FSMContext):
@@ -3036,9 +3520,8 @@ async def cb_owner_take_tickets(callback: CallbackQuery, state: FSMContext):
         await callback.answer("Недостаточно прав.", show_alert=True)
         return
     await state.set_state(AdminStates.waiting_take_ticket_user_id)
-    await callback.message.answer("Введите Telegram ID пользователя, у которого хотите забрать билеты:")
+    await callback.message.answer("Введите Telegram ID или @юзернейм пользователя, у которого хотите забрать билеты:")
     await callback.answer()
-
 
 @router.callback_query(F.data == "owner_tickets:give_all")
 async def cb_owner_give_all_tickets(callback: CallbackQuery, state: FSMContext):
@@ -3054,7 +3537,6 @@ async def cb_owner_give_all_tickets(callback: CallbackQuery, state: FSMContext):
         f"Введите количество билетов, которое хотите выдать ВСЕМ пользователям, нажавшим /start ({len(users)} чел.):"
     )
     await callback.answer()
-
 
 @router.message(AdminStates.waiting_give_all_tickets_amount)
 async def process_give_all_tickets_amount(message: Message, state: FSMContext):
@@ -3097,21 +3579,28 @@ async def process_give_all_tickets_amount(message: Message, state: FSMContext):
         parse_mode="HTML",
     )
 
-
 @router.message(AdminStates.waiting_ticket_user_id)
 async def ask_ticket_amount(message: Message, state: FSMContext):
-    if not message.text or not message.text.isdigit():
-        await message.answer("❌ ID должен быть числом. Попробуйте ещё раз:")
+    kind, val = parse_user_identifier(message.text)
+    if kind is None:
+        await message.answer("❌ Введите корректный Telegram ID или @юзернейм. Попробуйте ещё раз:")
         return
-    target_id = int(message.text)
-    if not get_user(target_id):
-        await message.answer("❌ Этот пользователь ещё не появлялся в базе бота.")
+    user = find_user_by_identifier(message.text)
+    if not user:
+        await message.answer(
+            "❌ Пользователь не найден в базе бота. "
+            "Попросите его сначала написать /start (или сообщение в чате с ботом), либо укажите его Telegram ID."
+        )
         await state.clear()
         return
+    target_id = user["user_id"]
     await state.update_data(target_id=target_id)
     await state.set_state(AdminStates.waiting_ticket_amount)
-    await message.answer("Введите количество билетов для начисления (целое положительное число):")
-
+    await message.answer(
+        f"Пользователь: {format_user_label(user)}\n"
+        f"Введите количество билетов для начисления (целое положительное число):",
+        parse_mode="HTML",
+    )
 
 @router.message(AdminStates.waiting_ticket_amount)
 async def process_ticket_amount(message: Message, state: FSMContext):
@@ -3125,15 +3614,15 @@ async def process_ticket_amount(message: Message, state: FSMContext):
 
     data = await state.get_data()
     target_id = data["target_id"]
+    user = get_user(target_id)
     _, delta, new_balance = add_tickets(target_id, amount, reason="Выдано владельцем")
     await state.clear()
 
     await message.answer(
-        f"✅ Начислено <b>+{delta}</b> билет(ов) пользователю <code>{target_id}</code>.\n"
+        f"✅ Начислено <b>+{delta}</b> билет(ов) пользователю {format_user_label(user, target_id)}.\n"
         f"Текущий баланс: <b>{new_balance}</b>",
         parse_mode="HTML",
     )
-    user = get_user(target_id)
     if target_id != OWNER_ID and user and user["started"] == 1:
         try:
             await bot.send_message(
@@ -3145,26 +3634,29 @@ async def process_ticket_amount(message: Message, state: FSMContext):
         except Exception:
             pass
 
-
 @router.message(AdminStates.waiting_take_ticket_user_id)
 async def ask_take_ticket_amount(message: Message, state: FSMContext):
-    if not message.text or not message.text.isdigit():
-        await message.answer("❌ ID должен быть числом. Попробуйте ещё раз:")
+    kind, val = parse_user_identifier(message.text)
+    if kind is None:
+        await message.answer("❌ Введите корректный Telegram ID или @юзернейм. Попробуйте ещё раз:")
         return
-    target_id = int(message.text)
-    user = get_user(target_id)
+    user = find_user_by_identifier(message.text)
     if not user:
-        await message.answer("❌ Этот пользователь ещё не появлялся в базе бота.")
+        await message.answer(
+            "❌ Пользователь не найден в базе бота. "
+            "Попросите его сначала написать /start (или сообщение в чате с ботом), либо укажите его Telegram ID."
+        )
         await state.clear()
         return
+    target_id = user["user_id"]
     await state.update_data(target_id=target_id)
     await state.set_state(AdminStates.waiting_take_ticket_amount)
     await message.answer(
+        f"Пользователь: {format_user_label(user)}\n"
         f"У пользователя сейчас <b>{user['tickets']}</b> билет(ов).\n"
         f"Введите количество билетов, которое хотите забрать (целое положительное число):",
         parse_mode="HTML",
     )
-
 
 @router.message(AdminStates.waiting_take_ticket_amount)
 async def process_take_ticket_amount(message: Message, state: FSMContext):
@@ -3178,22 +3670,22 @@ async def process_take_ticket_amount(message: Message, state: FSMContext):
 
     data = await state.get_data()
     target_id = data["target_id"]
+    user = get_user(target_id)
     _, delta, new_balance = add_tickets(target_id, -amount, reason="Забрано владельцем")
     await state.clear()
 
     if delta == 0:
         await message.answer(
-            f"ℹ️ У пользователя <code>{target_id}</code> уже 0 билетов, списывать нечего.",
+            f"ℹ️ У пользователя {format_user_label(user, target_id)} уже 0 билетов, списывать нечего.",
             parse_mode="HTML",
         )
         return
 
     await message.answer(
-        f"✅ Списано <b>{delta}</b> билет(ов) у пользователя <code>{target_id}</code>.\n"
+        f"✅ Списано <b>{delta}</b> билет(ов) у пользователя {format_user_label(user, target_id)}.\n"
         f"Текущий баланс: <b>{new_balance}</b>",
         parse_mode="HTML",
     )
-    user = get_user(target_id)
     if target_id != OWNER_ID and user and user["started"] == 1:
         try:
             await bot.send_message(
@@ -3205,7 +3697,6 @@ async def process_take_ticket_amount(message: Message, state: FSMContext):
         except Exception:
             pass
 
-
 # ================= РАЗДЕЛ «МИНИ-ИГРЫ» И ТАБЛИЦЫ ЛИДЕРОВ =================
 @router.message(F.chat.type == "private", F.text == "🎮 Мини-игры")
 async def show_minigames_menu(message: Message):
@@ -3214,12 +3705,11 @@ async def show_minigames_menu(message: Message):
     await message.answer(
         "<b>🎮 Мини-игры</b>\n"
         "• <b>Монетка</b> — только за билеты (шанс выиграть звёзды)\n"
-        "• <b>КНБ</b> и <b>Крестики-нолики</b> — за билеты или монеты (в чатах)\n\n"
+        "• <b>КНБ</b> и <b>Крестики-нолики</b> — за билеты, монеты или бесплатно (0 монет) в чатах\n\n"
         "Выберите игру или таблицу лидеров ниже:",
         parse_mode="HTML",
         reply_markup=get_minigames_keyboard(),
     )
-
 
 @router.callback_query(F.data == "menu:minigames")
 async def cb_minigames_menu(callback: CallbackQuery):
@@ -3229,13 +3719,12 @@ async def cb_minigames_menu(callback: CallbackQuery):
     await callback.message.edit_text(
         "<b>🎮 Мини-игры</b>\n"
         "• <b>Монетка</b> — только за билеты (шанс выиграть звёзды)\n"
-        "• <b>КНБ</b> и <b>Крестики-нолики</b> — за билеты или монеты (в чатах)\n\n"
+        "• <b>КНБ</b> и <b>Крестики-нолики</b> — за билеты, монеты или бесплатно (0 монет) в чатах\n\n"
         "Выберите игру или таблицу лидеров ниже:",
         parse_mode="HTML",
         reply_markup=get_minigames_keyboard(),
     )
     await callback.answer()
-
 
 @router.callback_query(F.data == "lb:menu")
 async def cb_leaderboard_menu(callback: CallbackQuery):
@@ -3248,7 +3737,6 @@ async def cb_leaderboard_menu(callback: CallbackQuery):
         reply_markup=get_leaderboard_menu_keyboard(),
     )
     await callback.answer()
-
 
 @router.callback_query(F.data.startswith("lb:"))
 async def cb_show_leaderboard(callback: CallbackQuery):
@@ -3270,7 +3758,6 @@ async def cb_show_leaderboard(callback: CallbackQuery):
         pass
     await callback.answer()
 
-
 @router.callback_query(F.data.startswith("lb_new:"))
 async def cb_show_leaderboard_new(callback: CallbackQuery):
     if not await is_subscribed(callback.from_user.id):
@@ -3288,7 +3775,6 @@ async def cb_show_leaderboard_new(callback: CallbackQuery):
     )
     await callback.answer()
 
-
 @router.callback_query(F.data == "menu:rps")
 async def cb_rps_info(callback: CallbackQuery):
     if not await is_subscribed(callback.from_user.id):
@@ -3299,17 +3785,18 @@ async def cb_rps_info(callback: CallbackQuery):
         "Игра проводится в групповых чатах, где добавлен бот.\n\n"
         "<b>Как сыграть:</b>\n"
         "• Перейдите в любой чат из списка ниже.\n"
-        "• На <b>1 билет</b>: ответьте на сообщение игрока командой <code>/rps</code> или <code>/knb</code>.\n"
-        "• На <b>монеты</b>: ответьте командой <code>/rps монеты 10</code> (или <code>/knb монеты 10</code>).\n"
+        "• Ответом на сообщение игрока: <code>/rps</code> (1 билет), <code>/rps монеты 10</code> или <code>/rps монеты 0</code> (бесплатно).\n"
+        "• По @юзернейму: <code>/rps @username</code> или <code>/rps @username монеты 10</code>.\n"
+        "• По ID: <code>/rps 123456789</code> или <code>/rps 123456789 монеты 10</code>.\n"
+        "• Также работает команда <code>/knb</code>.\n"
         "• Оба игрока выбирают Камень, Ножницы или Бумагу кнопками.\n\n"
         "<b>Условия:</b>\n"
-        "• Оба игрока должны нажать /start в боте.\n"
-        "• У каждого игрока должно хватать билетов (минимум 1) или монет (на выбранную ставку).\n"
+        "• Для игры на билеты или монеты (&gt;0) оба игрока должны нажать /start в боте.\n"
+        "• Игра на <b>0 монет</b> — бесплатная, без списания и начисления баланса.\n"
         "• Победитель получает ставку от проигравшего. При ничьей баланс не меняется."
     )
     await callback.message.edit_text(text, parse_mode="HTML", reply_markup=get_chat_game_info_keyboard("rps"))
     await callback.answer()
-
 
 @router.callback_query(F.data == "menu:ttt")
 async def cb_ttt_info(callback: CallbackQuery):
@@ -3321,17 +3808,18 @@ async def cb_ttt_info(callback: CallbackQuery):
         "Игра проводится в групповых чатах, где добавлен бот.\n\n"
         "<b>Как сыграть:</b>\n"
         "• Перейдите в любой чат из списка ниже.\n"
-        "• На <b>1 билет</b>: ответьте на сообщение игрока командой <code>/ttt</code> или <code>/xo</code>.\n"
-        "• На <b>монеты</b>: ответьте командой <code>/ttt монеты 10</code> (или <code>/xo монеты 10</code>).\n"
+        "• Ответом на сообщение игрока: <code>/ttt</code> (1 билет), <code>/ttt монеты 10</code> или <code>/ttt монеты 0</code> (бесплатно).\n"
+        "• По @юзернейму: <code>/ttt @username</code> или <code>/ttt @username монеты 10</code>.\n"
+        "• По ID: <code>/ttt 123456789</code> или <code>/ttt 123456789 монеты 10</code>.\n"
+        "• Также работает команда <code>/xo</code>.\n"
         "• Игроки ходят по очереди на поле 3×3: первый ходит ❌, второй — ⭕.\n\n"
         "<b>Условия:</b>\n"
-        "• Оба игрока должны нажать /start в боте.\n"
-        "• У каждого игрока должно хватать билетов (минимум 1) или монет (на выбранную ставку).\n"
+        "• Для игры на билеты или монеты (&gt;0) оба игрока должны нажать /start в боте.\n"
+        "• Игра на <b>0 монет</b> — бесплатная, без списания и начисления баланса.\n"
         "• Победитель получает ставку от проигравшего. При ничьей баланс не меняется."
     )
     await callback.message.edit_text(text, parse_mode="HTML", reply_markup=get_chat_game_info_keyboard("ttt"))
     await callback.answer()
-
 
 # ================= МИНИ-ИГРА «МОНЕТКА» (ТОЛЬКО БИЛЕТЫ) =================
 @router.callback_query(F.data == "menu:coin")
@@ -3361,7 +3849,6 @@ async def cb_start_coin_game(callback: CallbackQuery):
     )
     await callback.answer()
 
-
 def roll_coin_prize() -> str | None:
     r = random.random()
     if r < 0.005:
@@ -3373,7 +3860,6 @@ def roll_coin_prize() -> str | None:
     elif r < 0.205:
         return "15 звёзд ⭐"
     return None
-
 
 @router.callback_query(F.data.startswith("coin:"))
 async def play_coin_game(callback: CallbackQuery):
@@ -3425,7 +3911,7 @@ async def play_coin_game(callback: CallbackQuery):
             except Exception:
                 pass
 
-        for chat_id in get_all_groups():
+        for chat_id in get_win_notify_groups():
             try:
                 await bot.send_message(
                     chat_id,
@@ -3446,7 +3932,6 @@ async def play_coin_game(callback: CallbackQuery):
         )
     await callback.answer()
 
-
 # ================= КОМАНДА «АЛЬЯНС» (СПИСОК ВСЕХ КОМАНД) =================
 @router.message(F.text.func(lambda t: isinstance(t, str) and t.strip().lower() == "альянс"))
 async def cmd_alliance(message: Message):
@@ -3463,13 +3948,15 @@ async def cmd_alliance(message: Message):
         "• <code>/start</code> — открыть главное меню (в ЛС бота)\n"
         "• <code>альянс</code> — показать список всех команд\n"
         "• <code>/top</code> или <code>/stats</code> — топ общительности участников чата\n"
-        "• <code>/rps</code> или <code>/knb</code> — вызов в «КНБ» на 1 билет (ответом на сообщение игрока)\n"
-        "• <code>/rps монеты 10</code> — вызов в «КНБ» на монеты (ответом на сообщение игрока)\n"
-        "• <code>/ttt</code> или <code>/xo</code> — вызов в «Крестики-нолики» на 1 билет (ответом на сообщение игрока)\n"
-        "• <code>/ttt монеты 10</code> — вызов в «Крестики-нолики» на монеты (ответом на сообщение игрока)\n\n"
+        "• <code>/rps</code> или <code>/knb</code> — вызов в «КНБ» на 1 билет (ответом, по @юзернейму или ID)\n"
+        "• <code>/rps @username монеты 10</code> — вызов в «КНБ» на монеты (<code>0</code> — бесплатная игра)\n"
+        "• <code>/ttt</code> или <code>/xo</code> — вызов в «Крестики-нолики» на 1 билет (ответом, по @юзернейму или ID)\n"
+        "• <code>/ttt @username монеты 10</code> — вызов в «Крестики-нолики» на монеты (<code>0</code> — бесплатная игра)\n"
+        "• <code>/win_notify_off</code> / <code>/win_notify_on</code> — выключить/включить рассылку выигрышей в чате (для владельца, админов бота и админов чата)\n\n"
         "<b>Разделы меню (в ЛС бота):</b>\n"
         "• ⚔️ <b>Альянс</b> — главная игра (персонаж, королевство, поход за монетами, Лесопилка, Шахта, Кузница, магазин оружия и брони)\n"
-        "• 👤 <b>Мой профиль</b> — ID, юзернейм, билеты, монеты и статистика сообщений\n"
+        "• 👤 <b>Мой профиль</b> — ID, юзернейм, билеты, монеты, рефералы и статистика сообщений\n"
+        "• 👥 <b>Рефералы</b> — ваша ссылка, список приглашённых, бонусы и топ рефоводов\n"
         "• 🎮 <b>Мини-игры</b> — «Монетка» (за билеты), «КНБ», «Крестики-нолики» и таблицы лидеров\n"
         "• 🛒 <b>Купить билеты</b> — способы получения и цены билетов\n"
         "• 💬 <b>Список чатов</b> — все чаты, где добавлен бот\n"
@@ -3481,16 +3968,15 @@ async def cmd_alliance(message: Message):
     elif role == "owner" and message.chat.type == "private":
         text += (
             "\n\n<b>Для владельца:</b>\n"
-            "• 🎟 <b>Билеты</b> — дать билеты, забрать билеты или выдать всем\n"
-            "• 💰 <b>Управление монетами</b> (в меню «Альянс») — дать или забрать монеты\n"
-            "• ℹ️ <b>Информация по боту</b> — выигранные звёзды, потраченные билеты и монеты по играм\n"
+            "• 🎟 <b>Билеты</b> — дать билеты, забрать билеты (по ID или @юзернейму) или выдать всем\n"
+            "• 💰 <b>Управление монетами</b> (в меню «Альянс») — дать или забрать монеты (по ID или @юзернейму)\n"
+            "• ℹ️ <b>Информация по боту</b> — выигранные звёзды, потраченные билеты, монеты и рефералы\n"
             "• 👑 <b>Профили админов</b> — список всех администраторов\n"
-            "• ➕ / ➖ <b>Добавить / Удалить админа</b>\n"
+            "• ➕ / ➖ <b>Добавить / Удалить админа</b> (по ID или @юзернейму)\n"
             "• 📢 <b>Рассылка админам</b> / 📣 <b>Рассылка всем</b>\n"
             "• 💬 <b>Написать в чаты</b> — рассылка во все группы"
         )
     await message.answer(text, parse_mode="HTML")
-
 
 # ================= СТАТИСТИКА ОБЩИТЕЛЬНОСТИ В ЧАТЕ =================
 @router.message(F.chat.type.in_({"group", "supergroup"}), Command("top", "stats"))
@@ -3509,100 +3995,51 @@ async def cmd_chat_stats(message: Message):
         )
     await message.reply("\n".join(lines), parse_mode="HTML")
 
-
 # ================= ИГРА «КАМЕНЬ, НОЖНИЦЫ, БУМАГА» В ЧАТЕ =================
 @router.message(F.chat.type.in_({"group", "supergroup"}), Command("rps", "knb"))
 async def cmd_rps_challenge(message: Message):
     save_group(message.chat.id, message.chat.title, message.chat.username)
 
-    if not message.reply_to_message or not message.reply_to_message.from_user:
-        await message.reply(
-            "Чтобы бросить вызов, ответьте на сообщение другого игрока:\n"
-            "• На 1 билет: <code>/rps</code> или <code>/knb</code>\n"
-            "• На монеты: <code>/rps монеты 10</code>",
-            parse_mode="HTML",
-        )
+    info = await resolve_pvp_challenge(message, "/rps")
+    if not info:
         return
 
-    currency, bet, err = parse_pvp_bet(message.text)
-    if err:
-        await message.reply(err, parse_mode="HTML")
-        return
-
-    challenger = message.from_user
-    opponent = message.reply_to_message.from_user
-
-    if opponent.is_bot:
-        await message.reply("❌ Нельзя вызывать на дуэль бота.")
-        return
-    if opponent.id == challenger.id:
-        await message.reply("❌ Нельзя играть против самого себя.")
-        return
-
-    register_or_update_user(challenger.id, challenger.username, challenger.full_name)
-    register_or_update_user(opponent.id, opponent.username, opponent.full_name)
-
-    u_challenger = get_user(challenger.id)
-    u_opponent = get_user(opponent.id)
-
-    if not u_challenger or u_challenger["started"] != 1:
-        bot_info = await bot.get_me()
-        await message.reply(f"❌ Сначала нажмите /start в боте: https://t.me/{bot_info.username}")
-        return
-    if not u_opponent or u_opponent["started"] != 1:
-        bot_info = await bot.get_me()
-        await message.reply(
-            f"❌ Игрок {format_display_name(u_opponent)} ещё не нажал /start в боте: https://t.me/{bot_info.username}",
-            parse_mode="HTML",
-        )
-        return
-
-    if currency == "tickets":
-        if u_challenger["tickets"] < bet:
-            await message.reply("❌ У вас недостаточно билетов для игры (нужен минимум 1 билет).")
-            return
-        if u_opponent["tickets"] < bet:
-            await message.reply(
-                f"❌ У игрока {format_display_name(u_opponent)} недостаточно билетов для игры (нужен минимум 1 билет).",
-                parse_mode="HTML",
-            )
-            return
-        stake_label = "1 билет"
-    else:
-        p_ch = get_alliance_player(challenger.id)
-        p_op = get_alliance_player(opponent.id)
-        if p_ch["coins"] < bet:
-            await message.reply(f"❌ У вас недостаточно монет для ставки ({p_ch['coins']} из {bet}).")
-            return
-        if p_op["coins"] < bet:
-            await message.reply(
-                f"❌ У игрока {format_display_name(u_opponent)} недостаточно монет для ставки ({p_op['coins']} из {bet}).",
-                parse_mode="HTML",
-            )
-            return
-        stake_label = f"{bet} монет"
+    u_challenger = info["u_challenger"]
+    u_opponent = info["u_opponent"]
+    currency = info["currency"]
+    bet = info["bet"]
+    stake_label = info["stake_label"]
+    is_free = info["is_free"]
 
     game_id = uuid.uuid4().hex[:8]
     rps_games[game_id] = {
         "chat_id": message.chat.id,
-        "p1_id": challenger.id,
-        "p2_id": opponent.id,
+        "p1_id": u_challenger["user_id"],
+        "p2_id": u_opponent["user_id"],
         "p1_name": format_display_name(u_challenger),
         "p2_name": format_display_name(u_opponent),
         "currency": currency,
         "bet": bet,
+        "is_free": is_free,
         "choices": {},
     }
 
+    if is_free:
+        stake_line = f"Ставка: <b>{stake_label}</b>\n\n"
+        footer = FREE_GAME_FOOTER
+    else:
+        stake_line = f"Ставка: <b>{stake_label}</b> (победитель +{stake_label}, проигравший -{stake_label})\n\n"
+        footer = ""
+
     await message.reply(
         f"⚔️ <b>Вызов в «Камень, ножницы, бумагу»!</b>\n"
-        f"Ставка: <b>{stake_label}</b> (победитель +{stake_label}, проигравший -{stake_label})\n\n"
+        f"{stake_line}"
         f"• {rps_games[game_id]['p1_name']}: ⏳ выбирает...\n"
-        f"• {rps_games[game_id]['p2_name']}: ⏳ выбирает...",
+        f"• {rps_games[game_id]['p2_name']}: ⏳ выбирает..."
+        f"{footer}",
         parse_mode="HTML",
         reply_markup=get_rps_keyboard(game_id),
     )
-
 
 @router.callback_query(F.data.startswith("rps_cancel:"))
 async def cb_rps_cancel(callback: CallbackQuery):
@@ -3618,9 +4055,9 @@ async def cb_rps_cancel(callback: CallbackQuery):
         return
 
     rps_games.pop(game_id, None)
-    await callback.message.edit_text("❌ Дуэль в «Камень, ножницы, бумагу» отменена.")
+    footer = FREE_GAME_FOOTER if game.get("is_free") else ""
+    await callback.message.edit_text(f"❌ Дуэль в «Камень, ножницы, бумагу» отменена.{footer}")
     await callback.answer()
-
 
 @router.callback_query(F.data.startswith("rps:"))
 async def cb_rps_move(callback: CallbackQuery):
@@ -3644,7 +4081,9 @@ async def cb_rps_move(callback: CallbackQuery):
 
     currency = game["currency"]
     bet = game["bet"]
-    stake_label = "1 билет" if currency == "tickets" else f"{bet} монет"
+    is_free = game.get("is_free", currency == "coins" and bet == 0)
+    stake_label = "0 монет (бесплатная игра)" if is_free else ("1 билет" if currency == "tickets" else f"{bet} монет")
+    footer = FREE_GAME_FOOTER if is_free else ""
 
     if len(game["choices"]) < 2:
         p1_status = "✅ выбрал" if game["p1_id"] in game["choices"] else "⏳ выбирает..."
@@ -3653,7 +4092,8 @@ async def cb_rps_move(callback: CallbackQuery):
             f"⚔️ <b>Дуэль «Камень, ножницы, бумага»!</b>\n"
             f"Ставка: <b>{stake_label}</b>\n\n"
             f"• {game['p1_name']}: {p1_status}\n"
-            f"• {game['p2_name']}: {p2_status}",
+            f"• {game['p2_name']}: {p2_status}"
+            f"{footer}",
             parse_mode="HTML",
             reply_markup=get_rps_keyboard(game_id),
         )
@@ -3675,25 +4115,32 @@ async def cb_rps_move(callback: CallbackQuery):
         f"• {game['p2_name']}: {move_names[m2]}\n\n"
     )
 
-    if currency == "tickets":
-        u1 = get_user(game["p1_id"])
-        u2 = get_user(game["p2_id"])
-        if not u1 or not u2 or u1["tickets"] < bet or u2["tickets"] < bet:
-            await callback.message.edit_text("❌ Игра отменена: у одного из игроков закончились билеты.")
-            return
-    else:
-        p1 = get_alliance_player(game["p1_id"])
-        p2 = get_alliance_player(game["p2_id"])
-        if p1["coins"] < bet or p2["coins"] < bet:
-            await callback.message.edit_text("❌ Игра отменена: у одного из игроков недостаточно монет.")
-            return
+    if not is_free:
+        if currency == "tickets":
+            u1 = get_user(game["p1_id"])
+            u2 = get_user(game["p2_id"])
+            if not u1 or not u2 or u1["tickets"] < bet or u2["tickets"] < bet:
+                await callback.message.edit_text("❌ Игра отменена: у одного из игроков закончились билеты.")
+                return
+        else:
+            p1 = get_alliance_player(game["p1_id"])
+            p2 = get_alliance_player(game["p2_id"])
+            if p1["coins"] < bet or p2["coins"] < bet:
+                await callback.message.edit_text("❌ Игра отменена: у одного из игроков недостаточно монет.")
+                return
 
     if m1 == m2:
-        word = "Билеты" if currency == "tickets" else "Монеты"
-        await callback.message.edit_text(
-            header + f"🤝 <b>Ничья!</b> {word} остаются у игроков.",
-            parse_mode="HTML",
-        )
+        if is_free:
+            await callback.message.edit_text(
+                header + f"🤝 <b>Ничья!</b>{footer}",
+                parse_mode="HTML",
+            )
+        else:
+            word = "Билеты" if currency == "tickets" else "Монеты"
+            await callback.message.edit_text(
+                header + f"🤝 <b>Ничья!</b> {word} остаются у игроков.",
+                parse_mode="HTML",
+            )
         return
 
     p1_wins = (
@@ -3709,6 +4156,16 @@ async def cb_rps_move(callback: CallbackQuery):
         winner_id, loser_id = game["p2_id"], game["p1_id"]
         winner_name, loser_name = game["p2_name"], game["p1_name"]
 
+    if is_free:
+        await callback.message.edit_text(
+            header
+            + f"🏆 Победитель: <b>{winner_name}</b>\n"
+            + f"😔 Проигравший: <b>{loser_name}</b>"
+            + footer,
+            parse_mode="HTML",
+        )
+        return
+
     if currency == "tickets":
         _, _, w_balance = add_tickets(winner_id, bet, reason="Победа в КНБ")
         _, _, l_balance = add_tickets(loser_id, -bet, reason="Проигрыш в КНБ")
@@ -3723,103 +4180,54 @@ async def cb_rps_move(callback: CallbackQuery):
         parse_mode="HTML",
     )
 
-
 # ================= ИГРА «КРЕСТИКИ-НОЛИКИ» В ЧАТЕ =================
 @router.message(F.chat.type.in_({"group", "supergroup"}), Command("ttt", "xo"))
 async def cmd_ttt_challenge(message: Message):
     save_group(message.chat.id, message.chat.title, message.chat.username)
 
-    if not message.reply_to_message or not message.reply_to_message.from_user:
-        await message.reply(
-            "Чтобы бросить вызов, ответьте на сообщение другого игрока:\n"
-            "• На 1 билет: <code>/ttt</code> или <code>/xo</code>\n"
-            "• На монеты: <code>/ttt монеты 10</code>",
-            parse_mode="HTML",
-        )
+    info = await resolve_pvp_challenge(message, "/ttt")
+    if not info:
         return
 
-    currency, bet, err = parse_pvp_bet(message.text)
-    if err:
-        await message.reply(err, parse_mode="HTML")
-        return
-
-    challenger = message.from_user
-    opponent = message.reply_to_message.from_user
-
-    if opponent.is_bot:
-        await message.reply("❌ Нельзя вызывать на дуэль бота.")
-        return
-    if opponent.id == challenger.id:
-        await message.reply("❌ Нельзя играть против самого себя.")
-        return
-
-    register_or_update_user(challenger.id, challenger.username, challenger.full_name)
-    register_or_update_user(opponent.id, opponent.username, opponent.full_name)
-
-    u_challenger = get_user(challenger.id)
-    u_opponent = get_user(opponent.id)
-
-    if not u_challenger or u_challenger["started"] != 1:
-        bot_info = await bot.get_me()
-        await message.reply(f"❌ Сначала нажмите /start в боте: https://t.me/{bot_info.username}")
-        return
-    if not u_opponent or u_opponent["started"] != 1:
-        bot_info = await bot.get_me()
-        await message.reply(
-            f"❌ Игрок {format_display_name(u_opponent)} ещё не нажал /start в боте: https://t.me/{bot_info.username}",
-            parse_mode="HTML",
-        )
-        return
-
-    if currency == "tickets":
-        if u_challenger["tickets"] < bet:
-            await message.reply("❌ У вас недостаточно билетов для игры (нужен минимум 1 билет).")
-            return
-        if u_opponent["tickets"] < bet:
-            await message.reply(
-                f"❌ У игрока {format_display_name(u_opponent)} недостаточно билетов для игры (нужен минимум 1 билет).",
-                parse_mode="HTML",
-            )
-            return
-        stake_label = "1 билет"
-    else:
-        p_ch = get_alliance_player(challenger.id)
-        p_op = get_alliance_player(opponent.id)
-        if p_ch["coins"] < bet:
-            await message.reply(f"❌ У вас недостаточно монет для ставки ({p_ch['coins']} из {bet}).")
-            return
-        if p_op["coins"] < bet:
-            await message.reply(
-                f"❌ У игрока {format_display_name(u_opponent)} недостаточно монет для ставки ({p_op['coins']} из {bet}).",
-                parse_mode="HTML",
-            )
-            return
-        stake_label = f"{bet} монет"
+    u_challenger = info["u_challenger"]
+    u_opponent = info["u_opponent"]
+    currency = info["currency"]
+    bet = info["bet"]
+    stake_label = info["stake_label"]
+    is_free = info["is_free"]
 
     game_id = uuid.uuid4().hex[:8]
     board = [""] * 9
     ttt_games[game_id] = {
         "chat_id": message.chat.id,
-        "x_id": challenger.id,
-        "o_id": opponent.id,
+        "x_id": u_challenger["user_id"],
+        "o_id": u_opponent["user_id"],
         "x_name": format_display_name(u_challenger),
         "o_name": format_display_name(u_opponent),
         "currency": currency,
         "bet": bet,
+        "is_free": is_free,
         "turn": "X",
         "board": board,
     }
 
+    if is_free:
+        stake_line = f"Ставка: <b>{stake_label}</b>\n\n"
+        footer = FREE_GAME_FOOTER
+    else:
+        stake_line = f"Ставка: <b>{stake_label}</b> (победитель +{stake_label}, проигравший -{stake_label})\n\n"
+        footer = ""
+
     await message.reply(
         f"❌⭕ <b>Вызов в «Крестики-нолики»!</b>\n"
-        f"Ставка: <b>{stake_label}</b> (победитель +{stake_label}, проигравший -{stake_label})\n\n"
+        f"{stake_line}"
         f"• ❌ {ttt_games[game_id]['x_name']}\n"
         f"• ⭕ {ttt_games[game_id]['o_name']}\n\n"
-        f"Ход: <b>❌ {ttt_games[game_id]['x_name']}</b>",
+        f"Ход: <b>❌ {ttt_games[game_id]['x_name']}</b>"
+        f"{footer}",
         parse_mode="HTML",
         reply_markup=get_ttt_keyboard(game_id, board),
     )
-
 
 @router.callback_query(F.data.startswith("ttt_cancel:"))
 async def cb_ttt_cancel(callback: CallbackQuery):
@@ -3835,9 +4243,9 @@ async def cb_ttt_cancel(callback: CallbackQuery):
         return
 
     ttt_games.pop(game_id, None)
-    await callback.message.edit_text("❌ Игра «Крестики-нолики» отменена.")
+    footer = FREE_GAME_FOOTER if game.get("is_free") else ""
+    await callback.message.edit_text(f"❌ Игра «Крестики-нолики» отменена.{footer}")
     await callback.answer()
-
 
 @router.callback_query(F.data.startswith("ttt:"))
 async def cb_ttt_move(callback: CallbackQuery):
@@ -3865,7 +4273,9 @@ async def cb_ttt_move(callback: CallbackQuery):
 
     currency = game["currency"]
     bet = game["bet"]
-    stake_label = "1 билет" if currency == "tickets" else f"{bet} монет"
+    is_free = game.get("is_free", currency == "coins" and bet == 0)
+    stake_label = "0 монет (бесплатная игра)" if is_free else ("1 билет" if currency == "tickets" else f"{bet} монет")
+    footer = FREE_GAME_FOOTER if is_free else ""
 
     game["board"][idx] = current_turn
     result = check_ttt_winner(game["board"])
@@ -3880,7 +4290,8 @@ async def cb_ttt_move(callback: CallbackQuery):
             f"Ставка: <b>{stake_label}</b>\n\n"
             f"• ❌ {game['x_name']}\n"
             f"• ⭕ {game['o_name']}\n\n"
-            f"Ход: <b>{next_sym} {next_name}</b>",
+            f"Ход: <b>{next_sym} {next_name}</b>"
+            f"{footer}",
             parse_mode="HTML",
             reply_markup=get_ttt_keyboard(game_id, game["board"]),
         )
@@ -3900,34 +4311,41 @@ async def cb_ttt_move(callback: CallbackQuery):
     )
 
     if result == "draw":
-        word = "Билеты" if currency == "tickets" else "Монеты"
-        await callback.message.edit_text(
-            header + f"🤝 <b>Ничья!</b> {word} остаются у игроков.",
-            parse_mode="HTML",
-        )
+        if is_free:
+            await callback.message.edit_text(
+                header + f"🤝 <b>Ничья!</b>{footer}",
+                parse_mode="HTML",
+            )
+        else:
+            word = "Билеты" if currency == "tickets" else "Монеты"
+            await callback.message.edit_text(
+                header + f"🤝 <b>Ничья!</b> {word} остаются у игроков.",
+                parse_mode="HTML",
+            )
         await callback.answer()
         return
 
-    if currency == "tickets":
-        u_x = get_user(game["x_id"])
-        u_o = get_user(game["o_id"])
-        if not u_x or not u_o or u_x["tickets"] < bet or u_o["tickets"] < bet:
-            await callback.message.edit_text(
-                header + "❌ Игра отменена: у одного из игроков закончились билеты.",
-                parse_mode="HTML",
-            )
-            await callback.answer()
-            return
-    else:
-        p_x = get_alliance_player(game["x_id"])
-        p_o = get_alliance_player(game["o_id"])
-        if p_x["coins"] < bet or p_o["coins"] < bet:
-            await callback.message.edit_text(
-                header + "❌ Игра отменена: у одного из игроков недостаточно монет.",
-                parse_mode="HTML",
-            )
-            await callback.answer()
-            return
+    if not is_free:
+        if currency == "tickets":
+            u_x = get_user(game["x_id"])
+            u_o = get_user(game["o_id"])
+            if not u_x or not u_o or u_x["tickets"] < bet or u_o["tickets"] < bet:
+                await callback.message.edit_text(
+                    header + "❌ Игра отменена: у одного из игроков закончились билеты.",
+                    parse_mode="HTML",
+                )
+                await callback.answer()
+                return
+        else:
+            p_x = get_alliance_player(game["x_id"])
+            p_o = get_alliance_player(game["o_id"])
+            if p_x["coins"] < bet or p_o["coins"] < bet:
+                await callback.message.edit_text(
+                    header + "❌ Игра отменена: у одного из игроков недостаточно монет.",
+                    parse_mode="HTML",
+                )
+                await callback.answer()
+                return
 
     if result == "X":
         winner_id, loser_id = game["x_id"], game["o_id"]
@@ -3935,6 +4353,17 @@ async def cb_ttt_move(callback: CallbackQuery):
     else:
         winner_id, loser_id = game["o_id"], game["x_id"]
         winner_name, loser_name = game["o_name"], game["x_name"]
+
+    if is_free:
+        await callback.message.edit_text(
+            header
+            + f"🏆 Победитель: <b>{winner_name}</b>\n"
+            + f"😔 Проигравший: <b>{loser_name}</b>"
+            + footer,
+            parse_mode="HTML",
+        )
+        await callback.answer()
+        return
 
     if currency == "tickets":
         _, _, w_balance = add_tickets(winner_id, bet, reason="Победа в Крестики-нолики")
@@ -3950,7 +4379,6 @@ async def cb_ttt_move(callback: CallbackQuery):
         parse_mode="HTML",
     )
     await callback.answer()
-
 
 # ================= ПОДСЧЁТ СООБЩЕНИЙ В ЧАТЕ =================
 @router.message(F.chat.type.in_({"group", "supergroup"}) & F.text)
@@ -3978,7 +4406,6 @@ async def track_group_message(message: Message):
         mark_started=False,
     )
     record_message(user_id, message.chat.id)
-
 
 # ================= ФОНОВАЯ ВЫДАЧА +1 БИЛЕТА КАЖДЫЕ 24 ЧАСА =================
 async def daily_tickets_loop():
@@ -4033,7 +4460,6 @@ async def daily_tickets_loop():
 
         await asyncio.sleep(60)
 
-
 # ================= ЗАПУСК =================
 async def main():
     init_db()
@@ -4041,7 +4467,6 @@ async def main():
     asyncio.create_task(daily_tickets_loop())
     print("Бот запущен...")
     await dp.start_polling(bot)
-
 
 if __name__ == "__main__":
     asyncio.run(main())
